@@ -6,13 +6,14 @@
    ========================================================= */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
-const uid = () => crypto.randomUUID();
-const money = n => '¥' + Math.round(n).toLocaleString('en-US');
+const uid = () => crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(3)),n=>n.toString(36)).join('');
+const money = n => '¥' + (+n).toLocaleString('zh-CN',{maximumFractionDigits:2});
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const snap = v => Math.round(v / 10) * 10;
 const SPACE = { w: 820, h: 700 };
-
+const sp = () => (state && state.space) ? state.space : SPACE;
+const KEY = 'inventory.space.v1';
 
 function hueOf(str) {
   if (!str) return 205;
@@ -21,7 +22,7 @@ function hueOf(str) {
   return h;
 }
 const hueOfItem = it => hueOf((it.tags && it.tags[0]) || it.name);
-const money0 = n => '¥' + Math.round(n).toLocaleString('en-US');
+const money0 = n => '¥' + (+n).toLocaleString('zh-CN',{maximumFractionDigits:2});
 function areaText(c) { const m2 = (c.w * c.h) / 10000; return m2.toFixed(m2 < 10 ? 2 : 1) + '㎡'; }
 function toast(msg, actLabel, fn) {
   const t = $('#toast');
@@ -37,7 +38,103 @@ function toast(msg, actLabel, fn) {
 }
 
 let state;
-const ui = { view: 'plan', cid: null, tags: new Set(), sizeBy: 'value', q: '', sort: 'price', statusFilter: '', batch: false, sel: new Set() };
+const ui = { view: 'plan', cid: null, tags: new Set(), sizeBy: 'value', q: '', sort: 'price', statusFilter: '', batch: false, sel: new Set(), planZoom: 1, planMode: 'view', focus: null, tagMore: false, tagMoreList: false };
+
+
+const statuses=['在用','闲置','想买','待处理','已出'];
+const dayText=(d=new Date())=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const isDate=s=>typeof s==='string' && /^\d{4}-\d{2}-\d{2}$/.test(s)&&Number.isFinite(Date.parse(s))&&new Date(s).toISOString().slice(0,10)===s;
+const elapsed=s=>isDate(s)?Math.floor((Date.parse(dayText())-Date.parse(s))/86400000):0;
+const idle180=i=>i.status==='闲置'&&elapsed(i.idleSince)>=180;
+const tagSet=a=>[...new Set(a.map(t=>String(t).trim()).filter(Boolean))];
+function amount(value){
+  const s=String(value??'').trim().normalize('NFKC').replace(/^[¥￥]\s*/,'');
+  if(!s)return 0;
+  if(!/^(?:\d{1,10}|\d{1,3}(?:,\d{3}){1,2})(?:\.\d{1,2})?$/.test(s))return NaN;
+  return Number(s.replaceAll(',',''));
+}
+function readFields(prefix,status) {
+  const p=$('#'+prefix+'Price'),d=$('#'+prefix+'Date'),price=amount(p.value);
+  if(!Number.isFinite(price)){toast('请输入非负金额，最多两位小数');p.focus();return}
+  if(d.validity.badInput||d.value>dayText()){toast('购入日期不能晚于今天');d.focus();return}
+  const income=$('#'+prefix+'Income');
+  const recovery=income.value.trim()?amount(income.value):null;
+  if(status==='已出'&&recovery!==null&&!Number.isFinite(recovery)){toast('请检查回收金额');income.focus();return}
+  return {price,buyDate:d.value, recovery:status==='已出'?recovery:null};
+}
+function saleField(prefix,d){
+  return `<div class="field" id="${prefix}Sale" ${d.status==='已出'?'':'hidden'}><label for="${prefix}Income">实际回收金额（元）</label><input id="${prefix}Income" inputmode="decimal" placeholder="未记录" value="${esc(d.recovery??'')}"></div>`;
+}
+function normalizeData(d){
+  const id=v=>typeof v==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(v);
+  const fail=()=>{throw Error('清单格式不正确')};
+  if(!d||!Array.isArray(d.items)||!Array.isArray(d.containers))fail();
+  const space={w:d.space?.w??SPACE.w,h:d.space?.h??SPACE.h};
+  if(![space.w,space.h].every(v=>Number.isFinite(v)&&v>=300&&v<=3000))fail();
+  const regions=new Set(),ids=new Set();
+  const containers=d.containers.map(c=>{
+    if(!id(c?.id)||regions.has(c.id)||![c.x,c.y,c.h,c.w,c.hue].every(Number.isFinite)||c.h<=0||c.w<=0)fail();
+    regions.add(c.id);
+    const w=Math.min(c.w,space.w),h=Math.min(c.h,space.h);
+    return {id:c.id,name:String(c.name||'未命名区域'),x:clamp(c.x,0,space.w-w),y:clamp(c.y,0,space.h-h),w,h,hue:c.hue};
+  });
+  const items=d.items.map(i=>{
+    if(!id(i?.id)||ids.has(i.id)||typeof i.name!=='string'||!i.name.trim()||(i.tags!=null&&!Array.isArray(i.tags)))fail();
+    ids.add(i.id);
+    const status=i.status||'在用',price=Number(i.price??0);
+    if(!statuses.includes(status)||!Number.isFinite(price)||price<0||(i.buyDate&&!isDate(i.buyDate)))fail();
+    const item={id:i.id,name:i.name,price,status,cid:STASH.includes(status)||!regions.has(i.cid)?null:i.cid,tags:tagSet(i.tags||[]),icon:String(i.icon||'📦'),buyDate:i.buyDate||''};
+    if(status==='闲置'&&isDate(i.idleSince))item.idleSince=i.idleSince;
+    if(status==='已出'&&i.recovery!=null){if(!Number.isFinite(i.recovery)||i.recovery<0)fail();item.recovery=i.recovery}
+    return item;
+  });
+  return {space,containers,items};
+}
+const KEY_U='inventory.undo.v4';
+let undoStack=[],lastCommit='',previousStatus=new Map();
+function remember(){
+  lastCommit=JSON.stringify(state);
+  previousStatus=new Map(state.items.map(i=>[i.id,i.status]));
+}
+function record(undoing){
+  for(const i of state.items){
+    i.status=i.status||'在用';i.buyDate=i.buyDate||'';
+    i.tags=tagSet(i.tags||[]);
+    if(inStash(i))i.cid=null;
+    if(i.status!=='已出'||i.recovery==null)delete i.recovery;
+    if(i.status!=='闲置')delete i.idleSince;
+    else if(!undoing&&previousStatus.get(i.id)!=='闲置'&&!i.idleSince)i.idleSince=dayText();
+  }
+  if(lastCommit===JSON.stringify(state))return false;
+  if(!undoing&&lastCommit)undoStack.push(lastCommit);
+  let size=0;
+  while(undoStack.length>50)undoStack.shift();
+  for(let n=undoStack.length-1;n>=0;n--){
+    size+=undoStack[n].length;
+    if(size>900000&&n<undoStack.length-1){undoStack.splice(0,n+1);break}
+  }
+  return true;
+}
+function undo(){
+  const raw=undoStack.pop();
+  if(!raw)return toast('没有可撤销的操作');
+  state=JSON.parse(raw);
+  closeModal();closePop();ui.sel.clear();ui.batch=false;
+  save(true);renderAll();toast(`已撤销 · 还剩 ${undoStack.length} 步`);
+}
+document.addEventListener('keydown',e=>{
+  if((e.metaKey||e.ctrlKey)&&!e.shiftKey&&e.key.toLowerCase()==='z'&&overlay.hidden&&
+    !e.target.closest?.('input,textarea,select,[contenteditable]')&&state&&!$('#gate:not([hidden])')){
+    e.preventDefault();undo();
+  }
+});
+
+function deviceLabel() {
+  const ua = navigator.userAgent;
+  if (/iPad|Tablet/i.test(ua)) return '平板';
+  if (/Mobile|Android|iPhone/i.test(ua)) return '移动端';
+  return '电脑';
+}
 
 let revision=0, owner='', base=null, dirty=false, busy=false, ready=false, pendingKey='', lastSaved='';
 const mark=(msg,warn=false)=>{
@@ -46,45 +143,50 @@ const mark=(msg,warn=false)=>{
   b.style.color=warn?'var(--accent)':'var(--text-2)';
 };
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-function normalData(data) {
-  const key=s=>typeof s==='string' && /^[a-zA-Z0-9_-]{1,100}$/.test(s);
-  const containers=data.containers.map(c=>{
-    if(!key(c.id)||![c.x,c.y,c.w,c.h,c.hue].every(Number.isFinite)) throw Error();
-    return {id:c.id,name:String(c.name||'未命名区域'),x:c.x,y:c.y,w:c.w,h:c.h,hue:c.hue};
-  });
-  const items=data.items.map(i=>{
-    if(!key(i.id)||(i.cid!=null&&!key(i.cid))) throw Error();
-    return {id:i.id,cid:i.cid||null,name:String(i.name||'未命名物品'),price:Number.isFinite(+i.price)?+i.price:0,
-      tags:Array.isArray(i.tags)?i.tags.map(String):[],icon:String(i.icon||'📦'),status:String(i.status||'在用'),buyDate:String(i.buyDate||'')};
-  });
-  for(const arr of [containers,items]) if(new Set(arr.map(r=>r.id)).size!==arr.length) throw Error();
-  return {space:{...SPACE},containers,items};
-}
+
 function reconcile(before,local,remote) {
-  const result={space:{...SPACE}};
-  for (const k of ['containers','items']) {
-    const [a,b,c]=[before,local,remote].map(d=>new Map(d[k].map(x=>[x.id,x])));
-    const merged=new Map(c);
-    for(const id of new Set([...a.keys(),...b.keys()])) {
-      if(same(a.get(id),b.get(id))) continue;
-      if(!same(a.get(id),c.get(id))&&!same(b.get(id),c.get(id))) return null;
-      if(!b.has(id)) merged.delete(id);
-      else merged.set(id,b.get(id));
+  const result={};
+  function pick(a,b,c,what){
+    if(same(a,b))return c;
+    if(same(a,c)||same(b,c))return b;
+    if(a&&b&&c&&typeof a==='object'&&!Array.isArray(a)){
+      const obj={};
+      for(const key of new Set([...Object.keys(a),...Object.keys(b),...Object.keys(c)])){
+        const v=pick(a[key],b[key],c[key],what);
+        if(v!==undefined)obj[key]=v;
+      }
+      return obj;
     }
-    result[k]=Array.from(merged.values());
+    if(document.hidden)throw Error('defer');
+    const decision=confirm('两端都改动了「'+what+'」。确定保留本机的冲突值，取消采用云端的冲突值。其他修改将自动合并。');
+    return decision?b:c;
   }
-  if(result.items.some(i=>i.cid&&!result.containers.some(c=>c.id===i.cid))) return null;
-  return result;
+  result.space=pick(before.space,local.space,remote.space,'画布尺寸');
+  for(const k of ['containers','items']){
+    const [a,b,c]=[before,local,remote].map(d=>new Map(d[k].map(i=>[i.id,i])));
+    result[k]=[];
+    for(const id of new Set([...c.keys(),...b.keys()])){
+      const entry=pick(a.get(id),b.get(id),c.get(id),(b.get(id)||c.get(id)).name);
+      if(entry)result[k].push(entry);
+    }
+  }
+  return normalizeData(result);
 }
+
 function persist(){
   try {
     if(dirty) localStorage.setItem(pendingKey,JSON.stringify({revision,sha,base,data:JSON.parse(lastSaved)}));
     else localStorage.removeItem(pendingKey);
-  } catch {}
+    $('#saveAlert').hidden=true;
+  }catch{
+    $('#saveAlert').hidden=!dirty;
+    $('#saveMsg').textContent='本机暂存失败，等待同步时请勿关闭。';
+  }
 }
-function save(){
-  if(!ready) return;
-  const value=JSON.stringify(normalData(state));
+function save(undoing=false){
+  if(!ready||!record(undoing))return;
+  remember();
+  const value=JSON.stringify(normalizeData(state));
   if(value===lastSaved) return;
   lastSaved=value;
   dirty=true;
@@ -129,7 +231,7 @@ async function request(body) {
   const path='/contents/inventory.json';
   if(body){
     await checkRepo();
-    const bytes=new TextEncoder().encode(JSON.stringify({revision:body.revision+1,data:body.data},null,2)+'\n');
+    const bytes=new TextEncoder().encode(JSON.stringify({revision:body.revision+1,data:body.data})+'\n');
     if(bytes.length>980000) throw Error('413');
     let binary='';
     for(let i=0;i<bytes.length;i+=16384)binary+=String.fromCharCode(...bytes.subarray(i,i+16384));
@@ -162,23 +264,18 @@ function editing(){
 }
 function receive(server){
   if(server.sha===sha||!server.data||editing()) return false;
-  const remote=normalData(server.data);
+  const remote=normalizeData(server.data);
   let next=remote;
   if(dirty) {
     const local=JSON.parse(lastSaved);
     next=reconcile(base,local,remote);
-    if(!next) {
-      if(document.hidden) return false;
-      const useLocal=confirm('两台设备修改了同一条记录。点「确定」保留这台设备的整份清单并覆盖云端，点「取消」使用云端清单。未采用的版本可通过撤销恢复。');
-      next=useLocal?local:remote;
-      undoStack=[JSON.stringify(useLocal?remote:local)];
-    } else undoStack=[];
+    undoStack=[];
   } else undoStack=[];
   revision=server.revision;
   sha=server.sha;
   base=remote;
   state=structuredClone(next);
-  lastSaved=JSON.stringify(state);
+  lastSaved=JSON.stringify(state);remember();
   dirty=!same(next,remote);
   persist();
   if(ui.cid&&!cById(ui.cid)){ui.cid=null;ui.view='plan'}
@@ -194,7 +291,7 @@ async function syncCloud(){
     if(!dirty) {
       const reply=await request();
       if(reply.owner!==owner) throw Error('401');
-      if(reply.sha!==sha) deferred=!receive(reply);
+      if(reply.sha!==sha&&reply.revision>=revision) deferred=!receive(reply);
     }
     while(dirty&&!deferred) {
       const sent=lastSaved;
@@ -226,7 +323,7 @@ async function startCloud(){
       owner=reply.owner;
       revision=reply.revision;
       sha=reply.sha;
-      base=normalData(reply.data);
+      base=normalizeData(reply.data);
       const prefix='inventory.pending.github.'+owner+'.';
       pendingKey=prefix+crypto.randomUUID();
       state=structuredClone(base);
@@ -234,15 +331,15 @@ async function startCloud(){
         const old=Object.keys(localStorage).find(k=>k.startsWith(prefix));
         if(old) {
           const pending=JSON.parse(localStorage.getItem(old));
-          const data=normalData(pending.data);
+          const data=normalizeData(pending.data);
           if(!same(data,base)&&pending.sha){
-            const before=normalData(pending.base);
+            const before=normalizeData(pending.base);
             state=data; base=before; revision=pending.revision; sha=pending.sha; dirty=true;
           }
           pendingKey=old;
         }
       }catch{}
-      lastSaved=JSON.stringify(state);
+      lastSaved=JSON.stringify(state);remember();
       persist();
       renderAll();
       ready=true;
@@ -272,7 +369,7 @@ function disconnect(){
   location.reload();
 }
 const cById = id => state.containers.find(c => c.id === id);
-const STASH = ['想买', '待处理'];
+const STASH = ['想买', '待处理', '已出'];
 const inStash = it => STASH.indexOf(it.status) >= 0;
 const itemsOf = cid => state.items.filter(i => i.cid === cid && !inStash(i));
 const ownedItems = () => state.items.filter(i => !inStash(i));
@@ -334,7 +431,12 @@ function weights(items) {
   const pos = items.filter(i => i.price > 0);
   if (!pos.length) return items.map(() => ({ weight: 1 }));
   const avg = pos.reduce((s, i) => s + i.price, 0) / pos.length;
-  return items.map(i => ({ weight: i.price > 0 ? i.price : avg * 0.10 }));
+  const raw = items.map(i => i.price > 0 ? i.price : avg * 0.10);
+  const total = raw.reduce((a, b) => a + b, 0) || 1;
+  const floor = total * 0.013;               // 每块至少占 1.3%，避免小件消失
+  const boosted = raw.map(v => Math.max(v, floor));
+  const k = total / boosted.reduce((a, b) => a + b, 0);
+  return boosted.map(v => ({ weight: v * k }));
 }
 
 /* =========================================================
@@ -352,6 +454,7 @@ function renderRail() {
 
   const cs = state.containers.slice().sort((a, b) => sumPrice(itemsOf(b.id)) - sumPrice(itemsOf(a.id)));
   const sum = total || 1;
+  const loose=owned.filter(i=>!i.cid);
   $('#vbar').innerHTML = cs.map(c => {
     const v = sumPrice(itemsOf(c.id));
     return `<i style="--h:${c.hue};width:${Math.max(0.6, v / sum * 100)}%" title="${esc(c.name)} ${money0(v)}"></i>`;
@@ -366,27 +469,41 @@ function renderRail() {
       <span class="cname">${esc(c.name)}<em>${its.length} 件 · ${areaText(c)}</em></span>
       <span class="cval">${v ? money0(v) : '—'}</span>
     </button>`;
-  }).join('') || `<div class="hint">还没有区域，在右侧空白处拖拽即可框选。</div>`;
+  }).join('') || `<div class="hint">还没有区域</div>`;
 
+  if(loose.length){
+    $('#clist').insertAdjacentHTML('beforeend','<button class="citem" id="unplaced"><span></span><span class="cname">未分区<em>'+loose.length+' 件</em></span><span class="cval">'+money0(sumPrice(loose))+'</span></button>');
+    $('#unplaced').onclick=()=>{ui.statusFilter='';ui.q='未分区';ui.tags.clear();ui.sel.clear();ui.view='list';setSheet(false);renderAll()};
+    const bar=document.createElement('i');bar.style.cssText='--h:235;width:'+(sumPrice(loose)/sum*100)+'%';bar.title='未分区';$('#vbar').appendChild(bar);
+  }
   $('#stashlist').innerHTML = STASH.map(s => {
-    const arr = stashItems(s), v = sumPrice(arr);
+    const arr=stashItems(s),v=s==='已出'?arr.reduce((n,i)=>n+(i.recovery??0),0):sumPrice(arr);
     const on = ui.statusFilter === s && ui.view === 'list';
+    const nm = s === '想买' ? '想买清单' : s === '待处理' ? '待断舍离' : '已出（实际回收）';
+    const ic = s === '想买' ? '🛍' : s === '待处理' ? '📤' : '💴';
     return `<button class="stashbtn ${on ? 'on' : ''}" data-stash="${s}">
-      <span class="si">${s === '想买' ? '🛍' : '📤'}</span>
-      <span>${s === '想买' ? '想买清单' : '待断舍离'}</span>
+      <span class="si">${ic}</span><span>${nm}</span>
       <b>${arr.length}${v ? ' · ' + money0(v) : ''}</b></button>`;
   }).join('');
 
   const tagMap = new Map();
   state.items.forEach(i => (i.tags || []).forEach(t => tagMap.set(t, (tagMap.get(t) || 0) + 1)));
-  const tags = Array.from(tagMap.entries()).sort((a, b) => b[1] - a[1]);
-  $('#taglist').innerHTML = tags.map(([t, n]) =>
+  const allTags = Array.from(tagMap.entries()).sort((a, b) => b[1] - a[1]);
+  const shown=ui.tagMore?allTags:allTags.filter(([t],k)=>k<12||ui.tags.has(t));
+  $('#taglist').innerHTML = (shown.map(([t, n]) =>
     `<button class="chip ${ui.tags.has(t) ? 'on' : ''}" data-tag="${esc(t)}" style="--h:${hueOf(t)}"><i></i>${esc(t)}<span class="num" style="opacity:.5">${n}</span></button>`
-  ).join('') || `<span class="hint">还没有标签</span>`;
+  ).join('') || `<span class="hint">还没有标签</span>`)
+    + (allTags.length > 12 ? `<button class="chip" id="tagMore" style="--h:200">${ui.tagMore ? '收起' : '更多 ' + (allTags.length - 12)}</button>` : '');
 
+  const mm = state.meta || {};
+  const ml = $('#metaline');
+  if(ml)ml.textContent=''; if (ml && mm.updatedAt) {
+    const d = new Date(mm.updatedAt), p = n => String(n).padStart(2, '0');
+    ml.textContent = `最后修改 ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())} · ${mm.device || '电脑'}`;
+  }
   $('#railhint').innerHTML = ui.tags.size
-    ? `已选标签：${Array.from(ui.tags).map(t => '#' + esc(t)).join(' ')} — 仅高亮相关物品，其他变暗。<br><button class="chip" id="clearTags" style="margin-top:8px">清除筛选</button>`
-    : `空白处拖拽 = 新建区域，拖动可移动，右下角可缩放。<br>「想买」「待断舍离」放在暂存区，不占空间。`;
+    ? `已选标签：${Array.from(ui.tags).map(t => '#' + esc(t)).join(' ')}<br><button class="chip" id="clearTags" style="margin-top:8px">清除筛选</button>`
+    : `切换到「框选」可新建、移动和调整区域。`;
 }
 
 /* =========================================================
@@ -398,31 +515,53 @@ function renderPlan() {
   v.innerHTML = `
     <div class="viewhd">
       <h2>空间图</h2>
-      <span class="pill">画布 <b class="num">${(SPACE.w / 100).toFixed(1)} × ${(SPACE.h / 100).toFixed(1)} m</b></span>
+      <span class="pill">画布 <b class="num">${(sp().w / 100).toFixed(1)} × ${(sp().h / 100).toFixed(1)} m</b></span>
       <span class="pill">区域 <b class="num">${state.containers.length}</b></span>
       <span class="pill">物品 <b class="num">${ownedItems().length}</b></span>
       <span class="pill">总价 <b class="num">${money0(sumPrice(ownedItems()))}</b></span>
       <div style="flex:1"></div>
-      <div class="seg" id="planZoom">
-        ${[1, 1.5, 2].map(z => `<button data-z="${z}" class="${ui.planZoom === z ? 'on' : ''}">${z}×</button>`).join('')}
+      <div class="seg" id="planMode">
+        <button data-mode="view" class="${ui.planMode === 'view' ? 'on' : ''}">查看</button>
+        <button data-mode="draw" class="${ui.planMode === 'draw' ? 'on' : ''}">框选</button>
       </div>
+      <div class="zoomgrp">
+        <button class="zbtn" id="zOut">−</button>
+        <button class="zval" id="zVal">${Math.round(ui.planZoom * 100)}%</button>
+        <button class="zbtn" id="zIn">＋</button>
+      </div>
+      <button class="btn" id="zFit">适应</button>
     </div>
-    <div class="plan-scroll"><div class="planwrap" style="${ui.planZoom > 1 ? `width:${ui.planZoom * 100}%;max-width:none` : ''}"><div class="plan" id="plan">
-      ${state.containers.length ? '' : `<div class="plan-empty">在空白处按住并拖拽<br>框出一个区域，比如「客厅」「沙发」「床」</div>`}
+    <div class="plan-scroll"><div class="planwrap" style="${ui.planZoom !== 1 ? `width:${ui.planZoom * 100}%;max-width:none` : ''}"><div class="plan" id="plan">
+      ${state.containers.length ? '' : `<div class="plan-empty"><b>先框出一个区域</b><br>切到「框选」，在空白处按住拖拽<br>比如「客厅」「沙发」「床」<div class="pe-acts"><button class="btn" id="peDemo">新建区域</button></div></div>`}
     </div></div></div>`;
 
   const plan = $('#plan');
+  plan.classList.add('mode-' + ui.planMode);
+  plan.style.aspectRatio=sp().w+'/'+sp().h;
+  plan.style.backgroundSize=(2000/sp().w)+'% '+(2000/sp().h)+'%,100% 100%';
+  plan.parentNode.style.setProperty('--ratio',sp().w/sp().h);
+  $('#zVal').onclick=()=>$('#zFit').click();
   cs.forEach(c => plan.appendChild(makeTile(c)));
   const hint = document.createElement('div');
   hint.className = 'plan-hint';
-  hint.textContent = '空白处拖拽 = 新建区域 · 1 格 = 20cm';
+  hint.textContent = ui.planMode === 'draw' ? '拖拽空白处 = 新建区域 · 1 格 = 20cm' : '点区域查看 · 双指缩放';
   plan.appendChild(hint);
-  $$('#planZoom button').forEach(b => b.onclick = () => {
-    ui.planZoom = +b.dataset.z;
-    renderPlan();
-    const sc = $('.plan-scroll');
-    if (sc && ui.planZoom > 1) sc.scrollLeft = (sc.scrollWidth - sc.clientWidth) / 2;
+  $$('#planMode button').forEach(b => b.onclick = () => {
+    ui.planMode = b.dataset.mode; renderPlan();
   });
+  const setZ = z => {
+    ui.planZoom = clamp(Math.round(z * 100) / 100, 0.6, 3);
+    renderPlan();
+  };
+  const zIn = $('#zIn'), zOut = $('#zOut'), zFit = $('#zFit');
+  if (zIn) zIn.onclick = () => setZ(ui.planZoom * 1.25);
+  if (zOut) zOut.onclick = () => setZ(ui.planZoom / 1.25);
+  if (zFit) zFit.onclick = () => { ui.planZoom = 1; renderPlan(); const sc = $('.plan-scroll'); if (sc) { sc.scrollLeft = 0; sc.scrollTop = 0; } };
+  if($('#peDemo'))$('#peDemo').onclick=()=>$('#btnAddArea').click();
+  plan.onwheel = e => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault(); setZ(ui.planZoom * (e.deltaY > 0 ? 0.92 : 1.08));
+  };
   bindPlan(plan);
 }
 
@@ -430,7 +569,9 @@ function makeTile(c) {
   const el = document.createElement('div');
   el.className = 'tile' + (ui.cid === c.id && ui.view === 'detail' ? ' on' : '');
   el.dataset.cid = c.id;
-  el.style.cssText = `left:${c.x / SPACE.w * 100}%;top:${c.y / SPACE.h * 100}%;width:${c.w / SPACE.w * 100}%;height:${c.h / SPACE.h * 100}%;--h:${c.hue}`;
+  el.setAttribute('role','button'); el.tabIndex=0; el.setAttribute('aria-label',c.name);
+  el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click()}};
+  el.style.cssText = `left:${c.x / sp().w * 100}%;top:${c.y / sp().h * 100}%;width:${c.w / sp().w * 100}%;height:${c.h / sp().h * 100}%;--h:${c.hue}`;
   const its = itemsOf(c.id);
   const val = its.reduce((s, i) => s + i.price, 0);
   el.innerHTML = `<div class="mosaic"></div>
@@ -458,82 +599,188 @@ let drag = null;
 function toCm(e, plan) {
   const r = plan.getBoundingClientRect();
   return {
-    x: clamp((e.clientX - r.left) / r.width * SPACE.w, 0, SPACE.w),
-    y: clamp((e.clientY - r.top) / r.height * SPACE.h, 0, SPACE.h)
+    x: clamp((e.clientX - r.left) / r.width * sp().w, 0, sp().w),
+    y: clamp((e.clientY - r.top) / r.height * sp().h, 0, sp().h)
   };
 }
 function bindPlan(plan) {
+  const sc = plan.closest('.plan-scroll');
+  const pts = new Map();
+  let pinch0 = null, downTile = null;
+
+  const cancelDrag = () => {
+    if (drag && drag.mode === 'create' && drag.el && !drag.el.classList.contains('ghost-done')) drag.el.remove();
+    if (drag && drag.el && (drag.mode === 'move' || drag.mode === 'resize')) drag.el.style.cursor = 'grab';
+    if(drag?.o){
+      Object.assign(drag.c,drag.o); for(const ch of drag.childs||[]){ch.c.x=ch.ox;ch.c.y=ch.oy}
+      for(const c of state.containers){
+        const el=plan.querySelector('[data-cid="'+c.id+'"]');if(!el)continue;
+        Object.assign(el.style,{left:c.x/sp().w*100+'%',top:c.y/sp().h*100+'%',width:c.w/sp().w*100+'%',height:c.h/sp().h*100+'%'})
+      }
+    }
+    drag=null;downTile=null;
+  };
+
   plan.addEventListener('pointerdown', e => {
-    if (e.button !== 0) return;
+    if(e.target.closest('button'))return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 2) {
+      cancelDrag();
+      const [a, b] = Array.from(pts.values());
+      pinch0 = { d: Math.hypot(a.x - b.x, a.y - b.y), z: ui.planZoom };
+      return;
+    }
+    if (pts.size > 2) return;
+
     const tile = e.target.closest('.tile');
     const grip = e.target.closest('.tile-grip');
+    downTile = tile;
+
+    // 查看模式：任何拖动都是平移画布（移动区域请切到「框选」）
+    if (ui.planMode === 'view') {
+      drag = { mode: 'pan', sx: e.clientX, sy: e.clientY, sl: sc ? sc.scrollLeft : 0, st: sc ? sc.scrollTop : 0 };
+      try { plan.setPointerCapture(e.pointerId); } catch (err) { }
+      return;
+    }
+
     const p = toCm(e, plan);
-    plan.setPointerCapture(e.pointerId);
+    try { plan.setPointerCapture(e.pointerId); } catch (err) { }
     if (tile) {
       const c = cById(tile.dataset.cid);
       if (!c) return;
       if (grip) drag = { mode: 'resize', c, el: tile, sx: p.x, sy: p.y, o: { w: c.w, h: c.h } };
-      else drag = { mode: 'move', c, el: tile, sx: p.x, sy: p.y, o: { x: c.x, y: c.y }, moved: false, t0: Date.now() };
+      else {
+        // 中心点落在本区域内的其他区域 = 子区域，一起移动
+        const childs = state.containers.filter(x => x.id !== c.id
+          && x.x + x.w / 2 > c.x && x.x + x.w / 2 < c.x + c.w
+          && x.y + x.h / 2 > c.y && x.y + x.h / 2 < c.y + c.h)
+          .map(x => ({ c: x, ox: x.x, oy: x.y, el: plan.querySelector(`.tile[data-cid="${x.id}"]`) }));
+        drag = { mode: 'move', c, el: tile, sx: p.x, sy: p.y, o: { x: c.x, y: c.y }, moved: false, childs };
+      }
       tile.style.cursor = grip ? 'nwse-resize' : 'grabbing';
     } else {
-      drag = { mode: 'create', sx: p.x, sy: p.y, el: null };
+      drag = { mode: 'create', sx: p.x, sy: p.y, sx0: e.clientX, sy0: e.clientY, el: null };
       const g = document.createElement('div');
       g.className = 'ghost';
-      g.style.cssText = `left:${p.x / SPACE.w * 100}%;top:${p.y / SPACE.h * 100}%;width:0;height:0`;
+      g.style.cssText = `left:${p.x / sp().w * 100}%;top:${p.y / sp().h * 100}%;width:0;height:0`;
       plan.appendChild(g);
       drag.el = g;
     }
   });
 
   plan.addEventListener('pointermove', e => {
+    if (pts.has(e.pointerId)) pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    // 双指缩放
+    if (pts.size === 2 && pinch0) {
+      const [a, b] = Array.from(pts.values());
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinch0.d > 0) {
+        const z = clamp(pinch0.z * (d / pinch0.d), 0.6, 3);
+        const zr = Math.round(z * 100) / 100;
+        if (Math.abs(zr - ui.planZoom) > 0.02) { ui.planZoom = zr; schedulePlanRender(); }
+      }
+      return;
+    }
     if (!drag) return;
+
+    if (drag.mode === 'pan') {
+      if (!sc) return;
+      if (Math.abs(e.clientX - drag.sx) + Math.abs(e.clientY - drag.sy) > 4) drag.moved = true;
+      sc.scrollLeft = drag.sl - (e.clientX - drag.sx);
+      sc.scrollTop = drag.st - (e.clientY - drag.sy);
+      return;
+    }
+
     const p = toCm(e, plan);
     const { c, el } = drag;
     if (drag.mode === 'create') {
       const x = Math.min(drag.sx, p.x), y = Math.min(drag.sy, p.y);
       const w = Math.abs(p.x - drag.sx), h = Math.abs(p.y - drag.sy);
-      el.style.cssText = `left:${x / SPACE.w * 100}%;top:${y / SPACE.h * 100}%;width:${w / SPACE.w * 100}%;height:${h / SPACE.h * 100}%`;
+      el.style.cssText = `left:${x / sp().w * 100}%;top:${y / sp().h * 100}%;width:${w / sp().w * 100}%;height:${h / sp().h * 100}%`;
       el.textContent = `${Math.round(w)}×${Math.round(h)}cm`;
       drag.rect = { x, y, w, h };
     } else if (drag.mode === 'move') {
       const dx = p.x - drag.sx, dy = p.y - drag.sy;
       if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
-      c.x = clamp(snap(drag.o.x + dx), 0, SPACE.w - c.w);
-      c.y = clamp(snap(drag.o.y + dy), 0, SPACE.h - c.h);
-      el.style.left = c.x / SPACE.w * 100 + '%';
-      el.style.top = c.y / SPACE.h * 100 + '%';
+      c.x = clamp(snap(drag.o.x + dx), 0, sp().w - c.w);
+      c.y = clamp(snap(drag.o.y + dy), 0, sp().h - c.h);
+      el.style.left = c.x / sp().w * 100 + '%';
+      el.style.top = c.y / sp().h * 100 + '%';
+      (drag.childs || []).forEach(({ c: ch, ox, oy, el: ce }) => {
+        ch.x = clamp(snap(ox + dx), 0, sp().w - ch.w);
+        ch.y = clamp(snap(oy + dy), 0, sp().h - ch.h);
+        if (ce) { ce.style.left = ch.x / sp().w * 100 + '%'; ce.style.top = ch.y / sp().h * 100 + '%'; }
+      });
     } else if (drag.mode === 'resize') {
-      c.w = clamp(snap(drag.o.w + (p.x - drag.sx)), 30, SPACE.w - c.x);
-      c.h = clamp(snap(drag.o.h + (p.y - drag.sy)), 30, SPACE.h - c.y);
-      el.style.width = c.w / SPACE.w * 100 + '%';
-      el.style.height = c.h / SPACE.h * 100 + '%';
+      c.w = clamp(snap(drag.o.w + (p.x - drag.sx)), 30, sp().w - c.x);
+      c.h = clamp(snap(drag.o.h + (p.y - drag.sy)), 30, sp().h - c.y);
+      el.style.width = c.w / sp().w * 100 + '%';
+      el.style.height = c.h / sp().h * 100 + '%';
     }
   });
 
-  plan.addEventListener('pointerup', e => {
+  const endPointer = e => {
+    pts.delete(e.pointerId);
+    if (pts.size < 2) pinch0 = null;
     if (!drag) return;
     const d = drag; drag = null;
+    if (d.mode === 'pan') {
+      if (d.moved) { suppressClick = true; setTimeout(() => suppressClick = false, 90); }
+      return;
+    }
     if (d.mode === 'create') {
       const r = d.rect;
-      d.el && d.el.remove();
-      if (r && r.w >= 40 && r.h >= 40) {
-        openContainerModal(null, { x: snap(r.x), y: snap(r.y), w: snap(r.w), h: snap(r.h) });
-      }
-    } else {
-      d.el.style.cursor = 'grab';
-      suppressClick = (d.mode === 'resize') || !!d.moved;
-      setTimeout(() => suppressClick = false, 90);
-      save(); renderRail();
+      if (d.el) d.el.remove();
+      const moved = r && Math.abs(r.w) >= 45 && Math.abs(r.h) >= 45
+        && Math.hypot(e.clientX - d.sx0, e.clientY - d.sy0) > 16;
+      if (moved) openContainerModal(null, { x: snap(r.x), y: snap(r.y), w: snap(r.w), h: snap(r.h) });
+      return;
     }
-  });
+    d.el.style.cursor = 'grab';
+    suppressClick = (d.mode === 'resize') || !!d.moved;
+    setTimeout(() => suppressClick = false, 90);
+    save(); renderRail();
+  };
+  plan.addEventListener('pointerup', endPointer);
+  plan.addEventListener('pointercancel', e => { pts.delete(e.pointerId); pinch0 = null; cancelDrag(); });
 
   // 点击（未拖动）进入区域详情
   plan.addEventListener('click', e => {
-    if (suppressClick) return;
-    const tile = e.target.closest('.tile');
+    if (suppressClick){downTile=null;return;}
+    const tile = e.target.closest('.tile') || downTile;
+    downTile = null;
     if (!tile) return;
     ui.cid = tile.dataset.cid; ui.view = 'detail'; renderAll();
   });
+}
+
+let planRaf = 0;
+function schedulePlanRender() {
+  if (planRaf) return;
+  planRaf=requestAnimationFrame(()=>{
+    planRaf=0;
+    const wrap=$('.planwrap');if(!wrap||ui.view!=='plan')return;
+    wrap.style.width=ui.planZoom*100+'%';wrap.style.maxWidth=ui.planZoom===1?'':'none';
+    $('#zVal').textContent=Math.round(ui.planZoom*100)+'%';
+  });
+}
+
+/* 飞到某个区域：按可视区算出合适倍率并居中 */
+function flyTo(c, z) {
+  if (!c) return;
+  const sc0 = $('.plan-scroll');
+  const zz = z || clamp(Math.min(sp().w / c.w, sp().h / c.h) * 0.82, 1, 3);
+  ui.planZoom = Math.round(zz * 100) / 100;
+  ui.planMode = 'view';
+  renderPlan();
+  const sc = $('.plan-scroll'), plan = $('#plan');
+  if (!sc || !plan) return;
+  const pw = plan.offsetWidth, ph = plan.offsetHeight;
+  sc.scrollLeft = (c.x + c.w / 2) / sp().w * pw - sc.clientWidth / 2;
+  sc.scrollTop = (c.y + c.h / 2) / sp().h * ph - sc.clientHeight / 2;
+  const tile = plan.querySelector(`.tile[data-cid="${c.id}"]`);
+  if (tile) { tile.classList.add('on'); setTimeout(() => tile.classList.remove('on'), 1400); }
 }
 let suppressClick = false;
 
@@ -557,6 +804,7 @@ function renderDetail() {
       <span class="pill">物品 <b class="num">${its.length}</b></span>
       <span class="pill">总价 <b class="num">${money0(val)}</b></span>
       <div style="flex:1"></div>
+      <button class="btn" id="btnLocate">在空间图定位</button>
       <button class="btn" id="btnEditC">编辑区域</button>
       <button class="btn btn--danger" id="btnDelC">删除</button>
     </div>
@@ -580,7 +828,7 @@ function renderDetail() {
           <div class="addrow">
             <button type="button" class="icobtn" id="addIcon">📦</button>
             <input id="addName" placeholder="物品名称" required>
-            <input id="addPrice" type="number" min="0" step="1" placeholder="价格" class="w78">
+            <input id="addPrice" type="text" inputmode="decimal" placeholder="价格" class="w78">
           </div>
           <div class="addrow">
             <input id="addTags" placeholder="标签，空格分隔">
@@ -596,7 +844,7 @@ function renderDetail() {
               <span class="iico">${esc(i.icon)}</span>
               <span><b>${esc(i.name)}</b><em>${i.tags.map(t => '#' + esc(t)).join(' ') || '—'}</em></span>
               <span class="iprice">${i.price ? money0(i.price) : '¥0'}</span>
-              <span class="iact"><button class="mini" data-act="edit">✎</button><button class="mini" data-act="del">✕</button></span>
+              <span class="iact"><button class="mini" data-act="edit" aria-label="完整编辑">✎</button><button class="mini" data-act="del" aria-label="删除">✕</button></span>
             </div>`;
           }).join('') || `<div class="hint">还没有物品，用上面的表单加入第一件。</div>`}
         </div>
@@ -605,11 +853,14 @@ function renderDetail() {
 
   $('#btnBack').onclick = () => { ui.view = 'plan'; renderAll(); };
   $('#btnEditC').onclick = () => openContainerModal(c);
+  $('#btnLocate').onclick = () => { ui.view = 'plan'; renderAll(); flyTo(c); };
   $('#btnDelC').onclick = () => {
-    if (!confirm(`删除「${c.name}」及其 ${its.length} 件物品？`)) return;
-    state.items = state.items.filter(i => i.cid !== c.id);
-    state.containers = state.containers.filter(x => x.id !== c.id);
-    ui.view = 'plan'; ui.cid = null; save(); renderAll(); toast('已删除区域', '撤销', undo);
+    ask('删除区域', `「${c.name}」及其中 ${its.length} 件物品会一起删除，可用 Ctrl / ⌘ + Z 撤销。`).then(ok => {
+      if (!ok) return;
+      state.items=state.items.filter(i=>i.cid!==c.id||inStash(i));for(const i of state.items)if(i.cid===c.id)i.cid=null;
+      state.containers = state.containers.filter(x => x.id !== c.id);
+      ui.view = 'plan'; ui.cid = null; save(); renderAll(); toast('已删除区域', '撤销', undo);
+    });
   };
   $$('#segSize button').forEach(b => b.onclick = () => { ui.sizeBy = b.dataset.v; renderAll(); });
   $$('#vDetail [data-tag]').forEach(b => b.onclick = () => toggleTag(b.dataset.tag));
@@ -621,25 +872,29 @@ function renderDetail() {
     e.preventDefault();
     const name = $('#addName').value.trim();
     if (!name) return;
-    const price = Math.max(0, parseFloat($('#addPrice').value) || 0);
+    const price=amount($('#addPrice').value);if(!Number.isFinite(price))return toast('请输入非负金额，最多两位小数');
     const tags = $('#addTags').value.split(/[\s,，]+/).filter(Boolean);
-    state.items.push({ id: uid(), cid: c.id, name, price, tags, icon: addIconVal, status:'在用', buyDate:'' });
+    state.items.push({ id: uid(), cid: c.id, name, price, tags,status:'在用',buyDate:'',icon: addIconVal });
     save(); renderAll(); toast('已加入 ' + name);
     const nm = $('#addName'); if (nm) nm.focus();
   };
 
   // 物品行操作
+  const byId=new Map(state.items.map(i=>[i.id,i]));
   $$('#ilist .irow').forEach(row => {
-    const it = state.items.find(x => x.id === row.dataset.iid);
+    const it = byId.get(row.dataset.iid);
     row.onclick = ev => {
       const act = ev.target.closest('[data-act]');
+      if(act?.dataset.act==='edit')return openItemModal(it);
       if (act && act.dataset.act === 'del') {
-        if (!confirm('删除「' + it.name + '」？')) return;
-        state.items = state.items.filter(x => x.id !== it.id);
-        save(); renderAll(); toast('已删除', '撤销', undo);
+        ask('删除物品', `「${it.name}」将被移除，可用 Ctrl / ⌘ + Z 撤销。`).then(ok => {
+          if (!ok) return;
+          state.items = state.items.filter(x => x.id !== it.id);
+          save(); renderAll(); toast('已删除', '撤销', undo);
+        });
         return;
       }
-      openItemModal(it);
+      openQSheet(it);
     };
   });
 
@@ -648,6 +903,7 @@ function renderDetail() {
 
 let lastTmSize = '';
 function renderTreemap() {
+  if(ui.view!=='detail')return;
   const box = $('#treemap');
   if (!box) return;
   const c = cById(ui.cid);
@@ -663,7 +919,15 @@ function renderTreemap() {
   const its = itemsOf(c.id);
   box.innerHTML = '';
   if (!its.length) {
-    box.innerHTML = `<div style="position:absolute;inset:0;display:grid;place-items:center;color:var(--text-3);font-size:12.5px">这里还空着 — 用右侧表单添加物品</div>`;
+    box.innerHTML = `<div style="position:absolute;inset:0;display:grid;place-items:center;color:var(--text-3);font-size:12.5px">
+      <div style="text-align:center">
+        <div style="margin-bottom:12px">「${esc(c.name)}」还空着</div>
+        <button class="btn btn--primary" id="tmAdd">+ 添加第一件</button>
+        <button class="btn" id="tmMoveIn" style="margin-left:6px">从其他区域移入</button>
+      </div></div>`;
+    const a1 = $('#tmAdd'), a2 = $('#tmMoveIn');
+    if (a1) a1.onclick = () => { const f = $('#addName'); if (f) f.focus(); };
+    if (a2) a2.onclick = () => openMoveInModal(c);
     return;
   }
   const ws = weights(its);
@@ -672,8 +936,9 @@ function renderTreemap() {
   const layout = squarify(nodes, 0, 0, r.width, r.height);
   const frag = document.createDocumentFragment();
   let skipped = 0;
+  const skippedItems = [];
   layout.forEach(b => {
-    if (b.w < 4 || b.h < 4) { skipped++; return; }
+    if (b.w <= 6 || b.h <= 6) { skipped++; return; }
     const w = b.w - gap * 2, h = b.h - gap * 2;
     if (w <= 1 || h <= 1) return;
     const d = document.createElement('div');
@@ -697,15 +962,25 @@ function renderTreemap() {
         ${showPrice ? `<span class="tp">${b.price ? money0(b.price) : '¥0'}</span>` : ''}`;
     }
     d.title = `${b.name}｜${money0(b.price)}${b.tags.length ? '｜#' + b.tags.join(' #') : ''}`;
-    d.onclick = () => openItemModal(b);
+    // 用真实对象，避免改到副本
+    const real = state.items.find(x => x.id === b.id);
+    let longT = 0, longDone = false;
+    d.addEventListener('pointerdown', () => {
+      longDone = false;
+      longT = setTimeout(() => { longDone = true; if (navigator.vibrate) navigator.vibrate(12); openQSheet(real); }, 480);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(t => d.addEventListener(t, () => clearTimeout(longT)));
+    d.onclick = () => { if (longDone) { longDone = false; return; } openQSheet(real); };
     frag.appendChild(d);
   });
   box.appendChild(frag);
+  layout.forEach(b => { if (b.w <= 6 || b.h <= 6) skippedItems.push(b); });
   if (pillH) {
     if (skipped) {
       pillH.hidden = false;
-      pillH.textContent = `另有 ${skipped} 件太小未显示`;
-      pillH.title = layout.filter(b => b.w < 4 || b.h < 4).map(b => b.name).join('、');
+      pillH.textContent = `另有 ${skipped} 件太小 · 点开查看`;
+      pillH.style.cursor = 'pointer';
+      pillH.onclick = () => openSmallList(skippedItems);
     } else pillH.hidden = true;
   }
 }
@@ -716,17 +991,18 @@ window.addEventListener('resize', () => { lastTmSize = ''; if (ui.view === 'deta
    ========================================================= */
 function renderList() {
   const v = $('#vList');
-  const scoped = ui.statusFilter ? state.items.filter(i => i.status === ui.statusFilter) : state.items;
+
   const title = ui.statusFilter === '想买' ? '想买清单' : ui.statusFilter === '待处理' ? '待断舍离'
-    : ui.statusFilter ? ui.statusFilter + '的物品' : '物品清单';
+    : ui.statusFilter === '已出' ? '已出' : ui.statusFilter ? ui.statusFilter + '的物品' : '物品清单';
   v.innerHTML = `
     <div class="viewhd"><h2>${title}</h2>
-      <span class="pill">共 <b class="num">${scoped.length}</b> 件</span>
-      <span class="pill">${ui.statusFilter ? '合计' : '合计（含暂存）'} <b class="num">${money0(sumPrice(scoped))}</b></span>
+      <span class="pill" id="summary" aria-live="polite"></span>
+      <button id="clearList" class="lnk" hidden>清空筛选</button>
+
     </div>
     <div class="listbar">
-      <input type="search" id="qInput" placeholder="搜索名称 / 标签" value="${esc(ui.q)}">
-      <select id="sortSel" style="width:auto">
+      <input type="search" id="qInput" aria-label="搜索清单" placeholder="物品、区域、标签或价格区间" value="${esc(ui.q)}">
+      <select id="sortSel" aria-label="排序" style="width:auto">
         <option value="price" ${ui.sort === 'price' ? 'selected' : ''}>价格从高到低</option>
         <option value="priceAsc" ${ui.sort === 'priceAsc' ? 'selected' : ''}>价格从低到高</option>
         <option value="name" ${ui.sort === 'name' ? 'selected' : ''}>按名称</option>
@@ -734,38 +1010,68 @@ function renderList() {
         <option value="date" ${ui.sort === 'date' ? 'selected' : ''}>按购入日期</option>
       </select>
       <div style="flex:1"></div>
-      ${ui.statusFilter === '想买' ? `<button class="btn" id="btnAddWish">+ 加一件想买</button>` : ''}
+      <button class="btn btn--primary" id="newListItem">+ 新增物品</button>
       <button class="btn" id="btnBatch">${ui.batch ? '退出批量' : '批量选择'}</button>
-      <button class="btn" id="btnCsv2">导出 CSV</button>
+      <button class="btn" id="btnCsv2">导出结果</button>
     </div>
-    <div class="statuschips">${['全部', '在用', '闲置', '想买', '待处理'].map(s => {
+    <div class="statuschips" id="listTags">${(() => {
+      const m = new Map();
+      state.items.forEach(i => (i.tags || []).forEach(t => m.set(t, (m.get(t) || 0) + 1)));
+      const arr = Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+      const show=ui.tagMoreList?arr:arr.filter(([t],k)=>k<12||ui.tags.has(t));
+      return show.map(([t, n]) => `<button class="chip ${ui.tags.has(t) ? 'on' : ''}" data-ltag="${esc(t)}" style="--h:${hueOf(t)}"><i></i>${esc(t)}<span class="num" style="opacity:.45">${n}</span></button>`).join('')
+        + (arr.length > 12 ? `<button class="chip" id="tagMoreList" style="--h:200">${ui.tagMoreList ? '收起' : '更多 ' + (arr.length - 12)}</button>` : '');
+    })()}</div>
+    <div class="statuschips">${['全部', '在用', '闲置', '想买', '待处理', '已出'].map(s => {
       const k = s === '全部' ? '' : s;
       const n = k ? state.items.filter(i => i.status === k).length : state.items.length;
       return `<button class="chip ${ui.statusFilter === k ? 'on' : ''}" data-st="${k}" style="--h:${k ? hueOf(k) : 200}"><i></i>${s}<span class="num" style="opacity:.5">${n}</span></button>`;
     }).join('')}</div>
     <div class="tbl">
-      <div class="thead"><span style="display:grid;place-items:center">${ui.batch ? '<input type="checkbox" id="ckAll">' : ''}</span><span>物品</span><span>区域</span><span style="text-align:right">价格</span><span>标签</span><span></span></div>
+      <div class="thead"><span style="display:grid;place-items:center">${ui.batch ? '<input type="checkbox" id="ckAll" aria-label="全选筛选结果">' : ''}</span><span>物品</span><span>区域</span><span style="text-align:right">价格</span><span>标签</span><span></span></div>
       <div id="listBody"></div>
     </div>`;
-  $('#qInput').oninput = e => { ui.q = e.target.value; renderListBody(); };
+  let qT = 0;
+  $('#qInput').oninput = e => {
+    ui.q = e.target.value;ui.sel.clear();$('#batchbar')?.remove();
+    clearTimeout(qT);
+    qT = setTimeout(renderListBody, 160);
+  };
   $('#sortSel').onchange = e => { ui.sort = e.target.value; renderListBody(); };
-  $('#btnCsv2').onclick = exportCSV;
+  $('#btnCsv2').onclick = ()=>exportCSV(filteredList());
+  $('#clearList').onclick=()=>{ui.q='';ui.tags.clear();ui.statusFilter='';ui.sel.clear();renderAll();$('#qInput')?.focus()};
+  $('#newListItem').onclick=()=>openItemModal(null,true,{status:ui.statusFilter||'在用',tags:[...ui.tags]});
   $('#btnBatch').onclick = () => { ui.batch = !ui.batch; ui.sel.clear(); renderAll(); };
-  if ($('#btnAddWish')) $('#btnAddWish').onclick = () => openItemModal(null, true, { status: '想买', cid: null });
+
   if ($('#ckAll')) $('#ckAll').onclick = e => {
     if (e.target.checked) filteredList().forEach(i => ui.sel.add(i.id)); else ui.sel.clear();
     renderListBody();
   };
   $$('.statuschips [data-st]').forEach(b => b.onclick = () => { ui.statusFilter = b.dataset.st; ui.sel.clear(); renderAll(); });
+  $$('#listTags [data-ltag]').forEach(b => b.onclick = () => { toggleTag(b.dataset.ltag); });
   renderListBody();
 }
 
+function priceTest(q) {
+  let m = q.match(/^([<>]=?)\s*(\d+(?:\.\d+)?)$/);
+  if (m) {
+    const op = m[1], v = +m[2];
+    return p => op === '>' ? p > v : op === '>=' ? p >= v : op === '<' ? p < v : p <= v;
+  }
+  m = q.match(/^(\d+(?:\.\d+)?)\s*[-~]\s*(\d+(?:\.\d+)?)$/);
+  if (m) { const [a,b]=[+m[1],+m[2]].sort((a,b)=>a-b); return p => p >= a && p <= b; }
+  return null;
+}
 function filteredList() {
   const q = ui.q.trim().toLowerCase();
+  const pt = priceTest(q);
   let list = state.items.filter(i => {
     if (ui.statusFilter && i.status !== ui.statusFilter) return false;
+    if (ui.tags.size && !matchTag(i)) return false;
     if (!q) return true;
-    return i.name.toLowerCase().includes(q) || (i.tags || []).some(t => t.toLowerCase().includes(q));
+    if(q==='未分区')return !i.cid&&!inStash(i);
+    if (pt) return pt(i.price || 0);
+    return (cById(i.cid)?.name||'').toLowerCase().includes(q)||i.name.toLowerCase().includes(q) || (i.tags || []).some(t => t.toLowerCase().includes(q));
   });
   const st = {
     price: (a, b) => b.price - a.price,
@@ -780,68 +1086,132 @@ function filteredList() {
 
 function renderListBody() {
   const body = $('#listBody');
-  if (!body) return;
+  if (!body||ui.view!=='list') return;
   const list = filteredList();
+  const fk=JSON.stringify([ui.q,ui.statusFilter,[...ui.tags],ui.sort]);
+  if(ui.filterKey!==fk){ui.limit=60;ui.filterKey=fk}
+  const visible=new Set(list.map(i=>i.id));
+  for(const id of ui.sel)if(!visible.has(id))ui.sel.delete(id);
+  $('#summary').textContent='共 '+list.length+' 件 · '+(ui.statusFilter==='已出'?'回收 '+money0(list.reduce((n,i)=>n+(i.recovery??0),0)):'合计 '+money0(sumPrice(list)));
+  $('#clearList').hidden=!(ui.q||ui.statusFilter||ui.tags.size);
+  $('#btnCsv2').disabled=!list.length;
+  const ck=$('#ckAll');
+  if(ck){ck.checked=list.length>0&&ui.sel.size===list.length;ck.indeterminate=ui.sel.size>0&&!ck.checked;ck.disabled=!list.length;ck.title='全选筛选结果，包括未加载的物品'}
+
   const on = ui.tags.size > 0;
-  body.innerHTML = list.map(i => {
+  const rowHtml = i => {
     const c = cById(i.cid);
     const hit = matchTag(i), sel = ui.sel.has(i.id);
     const badge = i.status && i.status !== '在用'
-      ? `<em class="stat ${i.status === '想买' ? 's-buy' : i.status === '闲置' ? 's-idle' : 's-out'}">${esc(i.status)}</em>` : '';
+      ? `<em class="stat ${i.status === '想买' ? 's-buy' : i.status === '闲置' ? 's-idle' : 's-out'}">${i.status}</em>` : '';
     return `<div class="trow ${on ? (hit ? 'hit' : 'dim') : ''} ${sel ? 'sel' : ''}" data-iid="${i.id}">
       <span class="tico">${ui.batch ? `<input type="checkbox" class="ck" ${sel ? 'checked' : ''}>` : esc(i.icon)}</span>
       <span class="tname">${esc(i.name)}${badge}</span>
-      <span class="tcid" style="--h:${c ? c.hue : 200}"><i></i>${esc(c ? c.name : (i.status === '想买' ? '想买' : i.status === '待处理' ? '待处理' : '未归属'))}</span>
+      <span class="tcid" style="--h:${c ? c.hue : 200}"><i></i>${esc(c ? c.name : (i.status === '想买' ? '想买' : i.status === '待处理' ? '待处理' : i.status === '已出' ? '已出' : '未归属'))}</span>
       <span class="tprice">${i.price ? money0(i.price) : '—'}</span>
       <span class="ttags">${(i.tags || []).map(t => `<em class="tt">${esc(t)}</em>`).join('')}</span>
-      <span class="tact">${ui.batch ? '' : `<button class="mini" data-act="edit">✎</button><button class="mini" data-act="del">✕</button>`}</span>
+      <span class="tact">${ui.batch ? '' : (i.status === '想买' ? `<button class="mini" aria-label="已买到" data-act="buy" title="已买到">✓</button>` : '') + (i.status === '待处理' ? `<button class="mini" aria-label="标记已出" data-act="out" title="标记已出">💴</button>` : '') + `<button class="mini" data-act="edit" aria-label="完整编辑">✎</button><button class="mini" data-act="del" aria-label="删除">✕</button>`}</span>
     </div>`;
-  }).join('') || `<div style="padding:30px;text-align:center;color:var(--text-3);font-size:12.5px">没有匹配的物品</div>`;
+  };
+  const CHUNK = 60;
+  body.innerHTML = list.slice(0, ui.limit).map(rowHtml).join('')
+    || `<div style="padding:30px;text-align:center;color:var(--text-3);font-size:12.5px">没有匹配的物品</div>`;
+  if (list.length > ui.limit) {
+    let idx = ui.limit;
+    const more = document.createElement('button');
+    more.className = 'morebar';
+    more.textContent = `还有 ${list.length - CHUNK} 件 · 点击加载`;
+    more.onclick = () => {
+      const next = list.slice(idx, idx + CHUNK);
+      idx += CHUNK;ui.limit=idx;
+      more.insertAdjacentHTML('beforebegin', next.map(rowHtml).join(''));
+      bindRows();
+      if (idx >= list.length) more.remove();
+      else more.textContent = `还有 ${list.length - idx} 件 · 点击加载`;
+    };
+    body.appendChild(more);
+  }
 
+  bindRows();
+  renderBatchBar();
+}
+
+function bindRows() {
+  const byId=new Map(state.items.map(i=>[i.id,i]));
   $$('#listBody .trow').forEach(row => {
-    const it = state.items.find(x => x.id === row.dataset.iid);
+    if (row.dataset.bound) return;
+    row.dataset.bound = '1';
+    row.tabIndex=0;
+    row.onkeydown=e=>{if(e.target===row&&['Enter',' '].includes(e.key)){e.preventDefault();row.click()}};
+
+    const it = byId.get(row.dataset.iid);
+    if (!it) return;
     row.onclick = ev => {
       if (ui.batch) {
         if (ui.sel.has(it.id)) ui.sel.delete(it.id); else ui.sel.add(it.id);
         renderListBody(); return;
       }
       const act = ev.target.closest('[data-act]');
+      if(act?.dataset.act==='edit')return openItemModal(it);
+      if (act && act.dataset.act === 'buy') { openQSheet(it, '在用'); return; }
+      if (act && act.dataset.act === 'out') { openQSheet(it, '已出'); return; }
       if (act && act.dataset.act === 'del') {
-        if (!confirm('删除「' + it.name + '」？')) return;
-        state.items = state.items.filter(x => x.id !== it.id);
-        save(); renderAll(); toast('已删除', '撤销', undo);
+        ask('删除物品', `「${it.name}」将被移除，可用 Ctrl / ⌘ + Z 撤销。`).then(ok => {
+          if (!ok) return;
+          state.items = state.items.filter(x => x.id !== it.id);
+          save(); renderAll(); toast('已删除', '撤销', undo);
+        });
         return;
       }
-      openItemModal(it);
+      openQSheet(it);
     };
   });
-  renderBatchBar();
 }
 
 function renderBatchBar() {
   const old = $('#batchbar'); if (old) old.remove();
-  if (!ui.batch || !ui.sel.size) return;
+  if (!ui.batch||ui.view!=='list') return;
   const b = document.createElement('div');
   b.id = 'batchbar'; b.className = 'batchbar';
-  b.innerHTML = `<span class="cnt">已选 ${ui.sel.size} 项</span>
-    <button data-b="move">移动到…</button>
-    <button data-b="tag">打标签</button>
-    <button data-b="status">改状态</button>
-    <button data-b="del" class="danger">删除</button>
-    <button data-b="exit">退出</button>`;
+  if (!ui.sel.size) {
+    const nAll = filteredList().length;
+    b.innerHTML = `<span class="cnt">点行多选</span>
+      <button data-b="all">全选 ${nAll} 件</button>
+      <button data-b="zero">选 0 元物品</button>
+      <button data-b="idle">选闲置满 180 天</button>
+      <button data-b="exit">退出</button>`;
+  } else {
+    b.innerHTML = `<span class="cnt">已选 ${ui.sel.size} 项</span>
+      <button data-b="move">移动到…</button>
+      <button data-b="tag">打标签</button>
+      <button data-b="status">改状态</button>
+      <button data-b="del" class="danger">删除</button>
+      <button data-b="exit">退出</button>`;
+  }
   document.body.appendChild(b);
   b.onclick = ev => {
     const k = ev.target.closest('[data-b]')?.dataset.b;
     if (!k) return;
     const ids = Array.from(ui.sel);
     if (k === 'exit') { ui.batch = false; ui.sel.clear(); renderAll(); return; }
+    if (k === 'all') { filteredList().forEach(i => ui.sel.add(i.id)); renderListBody(); return; }
+    if (k === 'zero') { filteredList().filter(i => !i.price).forEach(i => ui.sel.add(i.id)); renderListBody(); return; }
+    if (k === 'idle') {
+      filteredList().filter(idle180).forEach(i=>ui.sel.add(i.id));
+      if(!ui.sel.size)toast('没有已记录闲置满 180 天的物品');
+
+
+      renderListBody(); return;
+    }
     if (k === 'move') return openMoveModal(ids);
     if (k === 'tag') return openTagApplyModal(ids);
     if (k === 'status') return openStatusApplyModal(ids);
     if (k === 'del') {
-      if (!confirm(`删除选中的 ${ids.length} 件物品？`)) return;
-      state.items = state.items.filter(i => !ui.sel.has(i.id));
-      ui.sel.clear(); save(); renderAll(); toast('已批量删除', '撤销', undo);
+      ask('批量删除', `选中 ${ids.length} 件物品将被移除，可用 Ctrl / ⌘ + Z 撤销。`).then(ok => {
+        if (!ok) return;
+        const drop=new Set(ids);state.items=state.items.filter(i=>!drop.has(i.id));
+        ui.sel.clear(); save(); renderAll(); toast('已批量删除', '撤销', undo);
+      });
     }
   };
 }
@@ -850,8 +1220,35 @@ function renderBatchBar() {
    弹窗
    ========================================================= */
 const overlay = $('#overlay'), modalBox = $('#modalBox');
-function openModal(html) { modalBox.innerHTML = html; overlay.hidden = false; }
-function closeModal() { overlay.hidden = true; modalBox.innerHTML = ''; }
+function openModal(html){
+  closePop();modalBox.innerHTML=html;modalBox.scrollTop=0;overlay.hidden=false;
+  modalBox.setAttribute('role','dialog');modalBox.setAttribute('aria-modal','true');
+  modalBox.setAttribute('aria-label',$('h3',modalBox)?.textContent||'物品详情');
+  for(const el of $$('.app,.topbar,#bnav,#batchbar'))el.inert=true;
+  modalBox.tabIndex=-1;modalBox.focus({preventScroll:true});
+}
+function closeModal(){
+  if(askResolve){const cancel=askResolve;askResolve=null;return cancel(false)}
+  const moved=$('#miList');
+  overlay.hidden=true;modalBox.innerHTML='';
+  for(const el of $$('.app,.topbar,#bnav,#batchbar'))el.inert=false;
+  if(moved)renderAll();
+}
+let askResolve = null;
+function ask(title, text, okLabel, danger) {
+  return new Promise(res => {
+    openModal(`<h3>${esc(title)}</h3>
+      <p class="hint" style="margin-bottom:4px;line-height:1.6">${esc(text || '')}</p>
+      <div class="modal-foot"><span class="sp"></span>
+        <button class="btn" id="askNo">取消</button>
+        <button class="btn ${danger === false ? 'btn--primary' : 'btn--danger'}" id="askYes">${esc(okLabel || '删除')}</button></div>`);
+    const done = v => { if (askResolve) { askResolve = null; } closeModal(); res(v); };
+    askResolve = done;
+    $('#askNo').onclick = () => done(false);
+    $('#askYes').onclick = () => done(true);
+    $('#askNo')?.focus();
+  });
+}
 overlay.addEventListener('click', e => { if (e.target === overlay) closeModal(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); closePop(); } });
 
@@ -883,23 +1280,25 @@ function openContainerModal(c, rect) {
   $('#mCancel').onclick = closeModal;
   if (!isNew) $('#mDel').onclick = () => {
     const its = itemsOf(c.id);
-    if (!confirm(`删除「${c.name}」及其 ${its.length} 件物品？`)) return;
-    state.items = state.items.filter(i => i.cid !== c.id);
-    state.containers = state.containers.filter(x => x.id !== c.id);
-    ui.cid = null; ui.view = 'plan'; save(); closeModal(); renderAll();
+    ask('删除区域', `「${c.name}」及其中 ${its.length} 件物品会一起删除，可用 Ctrl / ⌘ + Z 撤销。`).then(ok => {
+      if (!ok) return;
+      state.items=state.items.filter(i=>i.cid!==c.id||inStash(i));for(const i of state.items)if(i.cid===c.id)i.cid=null;
+      state.containers = state.containers.filter(x => x.id !== c.id);
+      ui.cid = null; ui.view = 'plan'; save(); closeModal(); renderAll();
+    });
   };
   $('#mSave').onclick = () => {
     const name = $('#mName').value.trim() || '未命名区域';
-    const w = clamp(+$('#mW').value || 100, 30, SPACE.w);
-    const h = clamp(+$('#mH').value || 100, 30, SPACE.h);
+    const w = clamp(+$('#mW').value || 100, 30, sp().w);
+    const h = clamp(+$('#mH').value || 100, 30, sp().h);
     if (isNew) {
-      snapshot();
-      const nc = { id: uid(), name, hue, x: data.x, y: data.y, w: Math.min(w, SPACE.w - data.x), h: Math.min(h, SPACE.h - data.y) };
+
+      const nc = { id: uid(), name, hue, x: data.x, y: data.y, w: Math.min(w, sp().w - data.x), h: Math.min(h, sp().h - data.y) };
       state.containers.push(nc);
       ui.cid = nc.id; ui.view = 'detail';
     } else {
       c.name = name; c.hue = hue; c.w = w; c.h = h;
-      c.x = clamp(c.x, 0, SPACE.w - w); c.y = clamp(c.y, 0, SPACE.h - h);
+      c.x = clamp(c.x, 0, sp().w - w); c.y = clamp(c.y, 0, sp().h - h);
     }
     save(); closeModal(); renderAll();
     if (isNew) toast('区域已创建，开始放东西吧');
@@ -909,20 +1308,21 @@ function openContainerModal(c, rect) {
 
 function openItemModal(it, isNew, preset) {
   const fresh = !it;
-  const d = it || Object.assign({ id: uid(), cid: null, name: '', price: 0, tags: [], icon: '📦', status: '在用', buyDate: '' }, preset || {});
+  const d = it ? {...it,...preset} : Object.assign({ id: uid(), cid: null, name: '', price: 0, tags: [], icon: '📦', status: '在用', buyDate: '' }, preset || {});
   openModal(`
     <h3>${fresh ? '新增物品' : '编辑物品'}</h3>
     <div class="field"><label>名称</label><input id="mName" value="${esc(d.name)}" placeholder="输入物品名称"></div>
     <div class="grid2">
-      <div class="field"><label>价格（元）</label><input id="mPrice" type="number" min="0" step="1" value="${d.price || 0}"></div>
-      <div class="field"><label>状态</label><select id="mStatus">${['在用', '闲置', '想买', '待处理'].map(x => `<option ${d.status === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
+      <div class="field"><label>价格（元）</label><input id="mPrice" type="text" inputmode="decimal" value="${d.price || 0}"></div>
+      <div class="field"><label>状态</label><select id="mStatus">${statuses.map(x => `<option ${d.status === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
     </div>
     <div class="grid2">
       <div class="field"><label>所属区域</label>
-        <select id="mCid"><option value="">— 不放进空间（暂存）—</option>${state.containers.map(c => `<option value="${c.id}" ${c.id === d.cid ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+        <select id="mCid"><option value="">未分区</option>${state.containers.map(c => `<option value="${c.id}" ${c.id === d.cid ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
       </div>
       <div class="field"><label>购入日期</label><input id="mDate" type="date" value="${d.buyDate || ''}"></div>
     </div>
+    ${saleField('m',d)}
     <div class="field"><label>标签（空格分隔）</label><input id="mTags" value="${esc((d.tags || []).join(' '))}" placeholder="数码 衣物 洗护…"></div>
     <div class="field"><label>图标</label>
       <div class="iconpick"><button class="icobtn" id="mIcon">${esc(d.icon)}</button><span class="hint">点击更换卡通图标</span></div>
@@ -934,41 +1334,179 @@ function openItemModal(it, isNew, preset) {
       <button class="btn" id="mCancel">取消</button>
       <button class="btn btn--primary" id="mSave">保存</button>
     </div>`);
+  const statusChange=()=>{
+    const stash=STASH.includes($('#mStatus').value);
+    $('#mCid').disabled=stash;
+    if(stash)$('#mCid').value='';
+    $('#mSale').hidden=$('#mStatus').value!=='已出';
+  };
+  $('#mDate').max=dayText();$('#mStatus').onchange=statusChange;statusChange();
   let icon = d.icon;
   const perDay = () => {
-    const dt = $('#mDate').value, pr = parseFloat($('#mPrice').value) || 0;
+    const dt = $('#mDate').value, pr = amount($('#mPrice').value);
     const box = $('#mPerDay');
     if (!dt || !pr) { box.textContent = ''; return; }
-    const days = Math.max(1, Math.round((Date.now() - new Date(dt + 'T00:00:00').getTime()) / 86400000));
+    const days = Math.max(1,elapsed(dt)+1);
     box.textContent = `已持有 ${days} 天 · 日均 ¥${(pr / days).toFixed(2)}`;
   };
   $('#mDate').oninput = perDay; $('#mPrice').oninput = perDay; perDay();
   $('#mIcon').onclick = e => openEmojiPicker(e.currentTarget, ic => { icon = ic; $('#mIcon').textContent = ic; });
   $('#mCancel').onclick = closeModal;
   $('#mDel').onclick = () => {
-    if (!confirm('删除「' + d.name + '」？')) return;
-    state.items = state.items.filter(x => x.id !== d.id);
-    save(); closeModal(); renderAll(); toast('已删除', '撤销', undo);
+    ask('删除物品', `「${d.name}」将被移除，可用 Ctrl / ⌘ + Z 撤销。`).then(ok => {
+      if (!ok) return;
+      state.items = state.items.filter(x => x.id !== d.id);
+      save(); closeModal(); renderAll(); toast('已删除', '撤销', undo);
+    });
   };
   $('#mSave').onclick = () => {
     const name = $('#mName').value.trim();
     if (!name) return toast('先给物品起个名字');
     const cid = $('#mCid').value || null;
-    let status = $('#mStatus').value;
-    if (cid && status !== '闲置') status = '在用';
+    const status=$('#mStatus').value, fields=readFields('m',status);if(!fields)return;
+
     const data = {
       name,
-      price: Math.max(0, parseFloat($('#mPrice').value) || 0),
+      ...fields,
       cid, status,
       buyDate: $('#mDate').value || '',
       tags: $('#mTags').value.split(/[\s,，]+/).filter(Boolean),
       icon
     };
-    if (fresh) state.items.push(Object.assign({ id: uid() }, data));
-    else { snapshot(); Object.assign(it, data); }
+    if(fresh){
+      const added={id:uid(),...data};
+      state.items.push(added);
+      if(ui.view==='list'&&!filteredList().includes(added)){
+        ui.q='';ui.tags.clear();ui.statusFilter='';ui.sel.clear();
+      }
+      if(ui.view==='list')ui.limit=Math.max(ui.limit||60,Math.ceil((filteredList().indexOf(added)+1)/60)*60);
+    }
+    else {  Object.assign(it, data); }
     save(); closeModal(); renderAll(); toast(fresh ? '已添加' : '已保存');
   };
   setTimeout(() => $('#mName')?.select(), 40);
+}
+
+/* ===== 从其他区域移入 ===== */
+function openMoveInModal(c) {
+  const pool = () => state.items.filter(i => i.cid !== c.id && i.status !== '已出');
+  openModal(`<h3>移入「${esc(c.name)}」</h3>
+    <div class="field"><input id="miQ" placeholder="搜索物品 / 标签"></div>
+    <p class="hint" style="margin-bottom:10px">点一条即移入，可连续点；移入后状态变为「在用」。</p>
+    <div class="ilist" id="miList" style="max-height:46vh;overflow:auto"></div>
+    <div class="modal-foot"><span class="sp"></span><button class="btn" id="miClose">完成</button></div>`);
+
+  const draw = () => {
+    const q = ($('#miQ').value || '').trim().toLowerCase();
+    const list = pool().filter(i => !q || i.name.toLowerCase().includes(q) || (i.tags || []).some(t => t.toLowerCase().includes(q)));
+    $('#miList').innerHTML = list.map(i => {
+      const cc = cById(i.cid);
+      return `<div class="irow" data-mid="${i.id}">
+        <span class="iico">${esc(i.icon)}</span>
+        <span><b>${esc(i.name)}</b><em>${cc ? esc(cc.name) : '暂存区'}</em></span>
+        <span class="iprice">${i.price ? money0(i.price) : '¥0'}</span><span class="iact">+</span></div>`;
+    }).join('') || `<div class="hint" style="padding:14px">没有可移入的物品</div>`;
+    $$('#miList .irow').forEach(row => row.onclick = () => {
+      const it = state.items.find(x => x.id === row.dataset.mid);
+      if (!it) return;
+      if(row.dataset.done)return;
+      it.cid = c.id; it.status = '在用';
+      save(); row.style.opacity = '.35'; row.dataset.done = '1';
+      toast(`「${it.name}」已移入`, '撤销', undo);
+      lastTmSize = '';
+    });
+  };
+  $('#miQ').oninput = draw;
+  $('#miClose').onclick=closeModal;
+  draw();
+}
+
+/* ===== 点方块 / 行的快速编辑 ===== */
+function openQSheet(it, preset) {
+  const statuses = ['在用', '闲置', '想买', '待处理', '已出'];
+  let cid = (preset === '已出' || preset === '想买') ? null : (it.cid || null);
+  let status = preset || it.status || '在用';
+  const subLabel = () => {
+    const c = cById(cid);
+    const where = c ? c.name : (status === '想买' ? '想买清单' : status === '待处理' ? '待断舍离' : status === '已出' ? '已出' : '未归属');
+    return where + ' · ' + status;
+  };
+  openModal(`
+    <div class="qs-head"><span class="qs-ico">${esc(it.icon)}</span>
+      <div><b>${esc(it.name)}</b><em id="qsSub">${esc(subLabel())}</em></div></div>
+    <div class="grid2">
+      <div class="field"><label>价格（元）</label><input id="qsPrice" type="text" inputmode="decimal" value="${it.price || 0}"></div>
+      <div class="field"><label>购入日期</label><input id="qsDate" type="date" value="${it.buyDate || ''}"></div>
+    </div>
+    <div class="field"><label>状态</label><div class="seg" id="qsStatus">
+      ${statuses.map(x => `<button data-s="${x}" class="${status === x ? 'on' : ''}">${x}</button>`).join('')}</div></div>
+    ${saleField('qs',{...it,status})}
+    <div class="field"><label>移动到</label><div class="qs-areas" id="qsAreas">
+      ${state.containers.map(cc => `<button data-c="${cc.id}" style="--h:${cc.hue}" class="${cid === cc.id ? 'on' : ''}">${esc(cc.name)}</button>`).join('')}
+      <button data-c="" class="${!cid ? 'on' : ''}">未分区</button></div></div>
+    <div class="modal-foot">
+      <button class="btn" id="qsMore">完整编辑</button>
+      ${it.cid ? '<button class="btn" id="qsLocate">定位</button>' : ''}
+      <span class="sp"></span>
+      <button class="btn" id="qsClose">关闭</button>
+      <button class="btn btn--primary" id="qsSave">保存</button>
+    </div>`);
+  const refresh = () => { const el = $('#qsSub'); if (el) el.textContent = subLabel(); };
+  $$('#qsStatus button').forEach(b => b.onclick = () => {
+    status = b.dataset.s;
+    if(STASH.includes(status)){cid=null;$$('#qsAreas button').forEach(x=>x.classList.toggle('on',!x.dataset.c))}
+    $('#qsSale').hidden=status!=='已出';
+    $$('#qsStatus button').forEach(x => x.classList.toggle('on', x === b));
+    refresh();
+  });
+  $$('#qsAreas button').forEach(b => b.onclick = () => {
+    cid = b.dataset.c || null;
+    if(cid&&status!=='闲置')status='在用';$('#qsSale').hidden=status!=='已出';
+
+    $$('#qsStatus button').forEach(x => x.classList.toggle('on', x.dataset.s === status));
+    $$('#qsAreas button').forEach(x => x.classList.toggle('on', x === b));
+    refresh();
+  });
+  $('#qsClose').onclick = closeModal;
+  const ql = $('#qsLocate');
+  if (ql) ql.onclick = () => {
+    const cc = cById(it.cid);
+    closeModal();
+    if (!cc) return;
+    ui.view = 'plan'; ui.cid = cc.id; renderAll(); flyTo(cc);
+    toast('已定位到 ' + cc.name);
+  };
+  $('#qsDate').max=dayText();
+  $('#qsMore').onclick=()=>{
+    const fields=readFields('qs',status);if(!fields)return;
+    openItemModal(it,false,{...fields,status,cid});
+  };
+  $('#qsSave').onclick=()=>{
+    const fields=readFields('qs',status);if(!fields)return;
+    Object.assign(it,fields,{status,cid});
+    save();closeModal();renderAll();toast('已保存','撤销',undo);
+  };
+
+  if(!matchMedia('(pointer: coarse)').matches)setTimeout(()=>$('#qsPrice')?.select(),40);
+}
+
+function openSmallList(list) {
+  if (!list || !list.length) return;
+  openModal(`<h3>太小没画出来的 ${list.length} 件</h3>
+    <p class="hint" style="margin-bottom:10px">点一条即可快速改价 / 改状态 / 移动。</p>
+    <div class="ilist" style="max-height:52vh;overflow:auto">
+      ${list.slice().sort((a, b) => b.price - a.price).map(i => `<div class="irow" data-qid="${i.id}">
+        <span class="iico">${esc(i.icon)}</span>
+        <span><b>${esc(i.name)}</b><em>${(i.tags || []).map(t => '#' + esc(t)).join(' ') || '—'}</em></span>
+        <span class="iprice">${i.price ? money0(i.price) : '¥0'}</span>
+        <span class="iact"></span></div>`).join('')}
+    </div>
+    <div class="modal-foot"><span class="sp"></span><button class="btn" id="smClose">关闭</button></div>`);
+  $$('#modalBox .irow[data-qid]').forEach(row => row.onclick = () => {
+    const it = state.items.find(x => x.id === row.dataset.qid);
+    if (it) { closeModal(); setTimeout(() => openQSheet(it), 60); }
+  });
+  $('#smClose').onclick = closeModal;
 }
 
 /* ===== 批量：移动 / 打标签 / 改状态 ===== */
@@ -985,7 +1523,7 @@ function openMoveModal(ids) {
     <div class="modal-foot"><span class="sp"></span><button class="btn" id="mvCancel">取消</button><button class="btn btn--primary" id="mvGo">移动</button></div>`);
   $('#mvCancel').onclick = closeModal;
   $('#mvGo').onclick = () => {
-    snapshot();
+
     const v = $('#mvSel').value;
     ids.forEach(id => {
       const it = state.items.find(x => x.id === id); if (!it) return;
@@ -1000,12 +1538,12 @@ function openMoveModal(ids) {
 
 function openStatusApplyModal(ids) {
   openModal(`<h3>修改 ${ids.length} 件物品的状态</h3>
-    <div class="field"><label>状态</label><select id="stSel">${['在用', '闲置', '想买', '待处理'].map(x => `<option>${x}</option>`).join('')}</select></div>
-    <p class="hint" style="margin-bottom:14px">选「想买 / 待处理」会从空间图移出，进入暂存区。</p>
+    <div class="field"><label>状态</label><select id="stSel">${statuses.map(x => `<option>${x}</option>`).join('')}</select></div>
+    <p class="hint" style="margin-bottom:14px">选「想买 / 待处理 / 已出」会从空间图移出，进入暂存区。</p>
     <div class="modal-foot"><span class="sp"></span><button class="btn" id="stCancel">取消</button><button class="btn btn--primary" id="stGo">应用</button></div>`);
   $('#stCancel').onclick = closeModal;
   $('#stGo').onclick = () => {
-    snapshot();
+
     const v = $('#stSel').value;
     ids.forEach(id => { const it = state.items.find(x => x.id === id); if (it) it.status = v; });
     ui.sel.clear(); ui.batch = false; save(); closeModal(); renderAll(); toast(`已改为「${v}」`, '撤销', undo);
@@ -1023,7 +1561,7 @@ function openTagApplyModal(ids) {
   $('#tgGo').onclick = () => {
     const tags = $('#tgIn').value.split(/[\s,，]+/).filter(Boolean);
     if (!tags.length) return toast('先输入标签');
-    snapshot();
+
     ids.forEach(id => {
       const it = state.items.find(x => x.id === id); if (!it) return;
       it.tags = mode === 'set' ? Array.from(new Set(tags)) : Array.from(new Set([...(it.tags || []), ...tags]));
@@ -1031,6 +1569,67 @@ function openTagApplyModal(ids) {
     ui.sel.clear(); ui.batch = false; save(); closeModal(); renderAll(); toast('标签已更新', '撤销', undo);
   };
   setTimeout(() => $('#tgIn')?.focus(), 40);
+}
+
+function openStats() {
+  const owned = ownedItems();
+  const total = sumPrice(owned);
+  const year = new Date().getFullYear();
+  const thisYear = state.items.filter(i => (i.buyDate || '').slice(0, 4) === String(year));
+  const dated = owned.filter(i => i.buyDate);
+  const idle = state.items.filter(i => i.status === '闲置');
+  const idleLong=idle.filter(idle180);
+  const wish = stashItems('想买'), pend = stashItems('待处理'), out = stashItems('已出');
+  const avg = owned.length ? total / owned.length : 0;
+  const top = owned.slice().sort((a, b) => b.price - a.price).slice(0, 5);
+  const byArea = state.containers.map(c => ({ c, v: sumPrice(itemsOf(c.id)) })).sort((a, b) => b.v - a.v);
+  const loose=owned.filter(i=>!i.cid);
+  if(loose.length)byArea.push({c:{name:'未分区'},v:sumPrice(loose)});
+  openModal(`<h3>数据概览</h3>
+    <div class="statgrid">
+      <div><b>${owned.length}</b><span>持有物品（件）</span></div>
+      <div><b>${money0(total)}</b><span>持有总价</span></div>
+      <div><b>${money0(avg)}</b><span>平均单价</span></div>
+      <div><b>${dated.length}/${owned.length}</b><span>填了购入日期</span></div>
+      <div><b>${thisYear.length} 件 · ${money0(sumPrice(thisYear))}</b><span>${year} 年购入</span></div>
+      <div><b>${idleLong.length} 件</b><span>闲置满 180 天</span></div>
+      <div><b>${wish.length} 件 · ${money0(sumPrice(wish))}</b><span>想买（预估）</span></div>
+      <div><b>${out.length} 件 · ${money0(out.reduce((a,i)=>a+(i.recovery??0),0))}</b><span>已出（实际回收）</span></div>
+    </div>
+    <div class="field"><label>最贵 5 件</label>
+      <div class="hint" style="line-height:1.9">${top.map((i, k) => `${k + 1}. ${esc(i.name)} — ${money0(i.price)}`).join('<br>') || '—'}</div>
+    </div>
+    <div class="field"><label>区域占比</label>
+      <div class="hint" style="line-height:1.9">${byArea.map(a => `${esc(a.c.name)} — ${money0(a.v)}（${total ? Math.round(a.v / total * 100) : 0}%）`).join('<br>') || '—'}</div>
+    </div>
+    <p class="hint">待处理 ${pend.length} 件 · 闲置起始日未知 ${idle.filter(i=>!i.idleSince).length} 件 · 未填回收金额 ${out.filter(i=>i.recovery==null).length} 件</p>
+    <div class="modal-foot"><span class="sp"></span><button class="btn" id="stClose">关闭</button></div>`);
+  $('#stClose').onclick = closeModal;
+}
+
+/* ===== 画布尺寸 ===== */
+function openSpaceModal() {
+  openModal(`<h3>画布尺寸</h3>
+    <p class="hint" style="margin-bottom:12px">当前 ${(sp().w / 100).toFixed(2)} × ${(sp().h / 100).toFixed(2)} m。放大后原有区域位置不变，可以直接往外画。</p>
+    <div class="grid2">
+      <div class="field"><label>宽（米）</label><input id="spW" type="text" inputmode="decimal" value="${(sp().w / 100).toFixed(2)}"></div>
+      <div class="field"><label>高（米）</label><input id="spH" type="text" inputmode="decimal" value="${(sp().h / 100).toFixed(2)}"></div>
+    </div>
+    <p class="hint" style="margin-bottom:12px">缩小时超出边界的区域会被裁到边界内。</p>
+    <div class="modal-foot"><span class="sp"></span><button class="btn" id="spCancel">取消</button><button class="btn btn--primary" id="spSave">保存</button></div>`);
+  $('#spCancel').onclick = closeModal;
+  $('#spSave').onclick = () => {
+    const w=Math.round(Number($('#spW').value)*100);
+    const h=Math.round(Number($('#spH').value)*100);
+    if(![w,h].every(x=>x>=300&&x<=3000))return toast('宽和高都应在 3 至 30 米之间');
+
+    state.space = { w, h };
+    state.containers.forEach(c => {
+      c.w = Math.min(c.w, w); c.h = Math.min(c.h, h);
+      c.x = clamp(c.x, 0, w - c.w); c.y = clamp(c.y, 0, h - c.h);
+    });
+    save(); closeModal(); renderAll(); toast(`画布已改为 ${(w / 100).toFixed(1)} × ${(h / 100).toFixed(1)} m`, '撤销', undo);
+  };
 }
 
 /* ===== 标签管理：改名 / 合并 / 删除 ===== */
@@ -1047,14 +1646,14 @@ function openTagMgr() {
   $$('#tmList [data-clear]').forEach(b => b.onclick = () => { b.parentElement.querySelector('input').value = ''; });
   $('#tmCancel').onclick = closeModal;
   $('#tmSave').onclick = () => {
-    const map2 = {};
+    const map2 = Object.create(null);
     let changed = false;
     $$('#tmList input').forEach(inp => {
       const o = inp.dataset.old.trim(), v = inp.value.trim();
       if (o && v !== o) { map2[o] = v; changed = true; }
     });
     if (!changed) { closeModal(); return toast('没有改动'); }
-    snapshot();
+
     state.items.forEach(i => {
       if (!i.tags || !i.tags.length) return;
       const out = [];
@@ -1117,80 +1716,82 @@ function stamp() {
 }
 function exportJSON() {
   const payload = {
-    app: '物品空间', version: 1, exportedAt: new Date().toISOString(),
-    space: SPACE, containers: state.containers, items: state.items
+    app: '物品空间', version: 3, exportedAt: new Date().toISOString(),
+    space: sp(), meta: state.meta || {}, containers: state.containers, items: state.items
   };
   download(`物品空间-${stamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
   toast('JSON 已导出');
 }
-function exportCSV() {
-  const rows = [['区域', '物品', '价格', '状态', '购入日期', '标签', '图标', '区域宽cm', '区域高cm']];
-  const order = state.containers.slice().sort((a, b) => a.name.localeCompare(b.name, 'zh'));
-  order.forEach(c => {
-    itemsOf(c.id).slice().sort((a, b) => b.price - a.price).forEach(i => {
-      rows.push([c.name, i.name, i.price, i.status || '在用', i.buyDate || '', (i.tags || []).join(' '), i.icon, c.w, c.h]);
-    });
-  });
-  STASH.forEach(s => stashItems(s).slice().sort((a, b) => b.price - a.price).forEach(i => {
-    rows.push([s === '想买' ? '（想买）' : '（待处理）', i.name, i.price, i.status, i.buyDate || '', (i.tags || []).join(' '), i.icon, '', '']);
-  }));
-  const csv = '\ufeff' + rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
-  download(`物品清单-${stamp()}.csv`, csv, 'text/csv;charset=utf-8');
-  toast('CSV 已导出');
+
+function exportCSV(selection) {
+  const scope=Array.isArray(selection)?selection:state.items;
+  const rows=[['区域','物品','价格','状态','购入日期','标签','图标','区域x','区域y','区域宽cm','区域高cm','闲置开始','实际回收金额']];
+  for(const i of scope){
+    const c=inStash(i)?null:cById(i.cid);
+    rows.push([c?.name||(inStash(i)?i.status:'未分区'),i.name,i.price,i.status,i.buyDate,i.tags.join(' '),i.icon,c?.x,c?.y,c?.w,c?.h,i.idleSince,i.recovery]);
+  }
+  const cell=v=>{
+    let t=String(v??'');
+    if(typeof v==='string'&&/^\s*[=+\-@]/.test(t))t="'"+t;
+    return '"'+t.replaceAll('"','""')+'"';
+  };
+  download(`物品清单-${stamp()}.csv`,'\ufeff'+rows.map(row=>row.map(cell).join(',')).join('\r\n'),'text/csv;charset=utf-8');
+  toast(`已导出 ${scope.length} 件`);
 }
 
-function mergeData(d) {
-  const cMap = Object.create(null);
-  let addC = 0, updC = 0, addI = 0, updI = 0;
-  (d.containers || []).forEach(c => {
-    let local = state.containers.find(x => x.id === c.id) || state.containers.find(x => x.name === c.name);
-    if (local) {
-      Object.assign(local, { name: c.name, x: c.x, y: c.y, w: c.w, h: c.h, hue: c.hue });
-      cMap[c.id] = local.id; updC++;
-    } else {
-      const nc = Object.assign({}, c, { id: uid() });
-      state.containers.push(nc); cMap[c.id] = nc.id; addC++;
-    }
-  });
-  (d.items || []).forEach(i => {
-    const cid = i.cid ? (cMap[i.cid] || (cById(i.cid) ? i.cid : null)) : null;
-    let local = state.items.find(x => x.id === i.id);
-    if (!local) local = state.items.find(x => x.name === i.name && Math.abs((+x.price || 0) - (+i.price || 0)) < 0.01 && (x.cid || null) === cid);
-    if (local) {
-      const merged = Object.assign({}, i);
-      merged.id = local.id;
-      merged.cid = cid;
-      merged.tags = Array.from(new Set([...(local.tags || []), ...(i.tags || [])]));
-      merged.buyDate = [local.buyDate, i.buyDate].filter(Boolean).sort()[0] || '';
-      merged.status = i.status || local.status || '在用';
-      Object.assign(local, merged); updI++;
-    } else {
-      state.items.push({
-        id: uid(), cid, name: i.name, price: +i.price || 0,
-        tags: Array.isArray(i.tags) ? i.tags.slice() : [],
-        icon: i.icon || '📦', status: i.status || '在用', buyDate: i.buyDate || ''
-      });
-      addI++;
-    }
-  });
-  ui.cid = null; ui.view = 'plan'; ui.statusFilter = ''; ui.sel.clear(); ui.batch = false;
-  save(); renderAll();
-  return { addC, updC, addI, updI };
+function mergePlan(d){
+  const result=structuredClone(state);
+  const mapping=new Map(),claimed=new Set(),used=new Set(),changed=[];
+  let addC=0,updC=0,addI=0,updI=0;
+  for(const c of d.containers){
+    const local=state.containers.find(x=>x.id===c.id)||state.containers.find(x=>x.name===c.name&&!claimed.has(x.id)&&!d.containers.some(other=>other.id===x.id));
+    mapping.set(c.id,local?.id||c.id);
+    if(local){
+      claimed.add(local.id);
+      Object.assign(result.containers.find(x=>x.id===local.id),c,{id:local.id});updC++;
+    }else{result.containers.push({...c});addC++}
+  }
+  const incomingIds=new Set(d.items.map(i=>i.id));
+  for(const i of d.items){
+    const cid=mapping.get(i.cid)||null;
+    const local=state.items.find(x=>x.id===i.id)||state.items.find(x=>!used.has(x.id)&&!incomingIds.has(x.id)&&x.name===i.name&&x.price===i.price&&x.cid===cid&&x.status===i.status&&x.buyDate===i.buyDate);
+    if(!local){result.items.push({...i,cid});addI++;continue}
+    used.add(local.id);updI++;
+    const item={...i,id:local.id,cid,tags:tagSet([...local.tags,...i.tags])};
+    const diff=Object.entries({name:'名称',price:'价格',status:'状态',buyDate:'日期',tags:'标签',cid:'区域',recovery:'回收金额',idleSince:'闲置开始',icon:'图标'}).filter(([k])=>JSON.stringify(local[k])!==JSON.stringify(item[k])).map(([k,s])=>s);
+    if(diff.length)changed.push({name:i.name,f:diff.join('、')});
+    result.items[result.items.findIndex(x=>x.id===local.id)]=item;
+  }
+  result.space={w:Math.max(sp().w,d.space.w),h:Math.max(sp().h,d.space.h)};
+  return {result,addC,updC,addI,updI,changed};
 }
+function mergeData(d) {
+  const merged=mergePlan(d);
+  applyData(merged.result);
+  return merged;
+}
+function previewMerge(d){return mergePlan(d)}
 
 function chooseImport(d, src) {
-  try { d=normalData(d); } catch { return toast('数据格式不对'); }
-  if (!d || !Array.isArray(d.containers) || !Array.isArray(d.items)) return toast('数据格式不对');
+  try{d=normalizeData(d)}catch{return toast('清单格式有误，未导入')}
+  const pv = previewMerge(d);
+  const list = pv.changed.slice(0, 6);
   openModal(`<h3>导入数据</h3>
-    <p class="hint" style="margin-bottom:12px">来源：${esc(src)} · ${d.items.length} 件物品 / ${d.containers.length} 个区域（当前清单有 ${state.items.length} 件）</p>
+    <p class="hint" style="margin-bottom:10px">来源：${esc(src)} · ${d.items.length} 件 / ${d.containers.length} 个区域（本机 ${state.items.length} 件）</p>
+    <div class="imstat">
+      <span><b>${pv.addI}</b>件新增</span>
+      <span><b>${pv.updI}</b>件更新</span>
+      <span><b>${pv.changed.length}</b>件内容有差异</span>
+    </div>
+    ${list.length ? `<div class="imchg">${list.map(c => `<div><b>${esc(c.name)}</b><em>${esc(c.f)}</em></div>`).join('')}${pv.changed.length > list.length ? `<div class="hint">还有 ${pv.changed.length - list.length} 项…</div>` : ''}</div>` : ''}
     <div class="imopt">
-      <button data-m="merge"><b>合并</b><span>保留现有物品，补充新物品。同一件以导入内容为准，标签合并。</span></button>
-      <button data-m="replace"><b>覆盖</b><span>用这份数据替换云端清单，所有设备都会同步更新。</span></button>
+      <button data-m="merge"><b>合并（推荐）</b><span>现有物品保留，来源里新增的补进来；同一件物品以来源为准，标签取并集。</span></button>
+      <button data-m="replace"><b>覆盖</b><span>这份清单将替换云端数据，所有设备都会同步更新。</span></button>
     </div>
     <div class="modal-foot"><span class="sp"></span><button class="btn" id="imCancel">取消</button></div>`);
   $('#imCancel').onclick = closeModal;
   $$('.imopt [data-m]').forEach(b => b.onclick = () => {
-    snapshot();
+
     if (b.dataset.m === 'replace') {
       applyData(d); closeModal(); toast(`已覆盖：${d.items.length} 件`, '撤销', undo);
     } else {
@@ -1218,15 +1819,17 @@ $('#btnExport').onclick = e => {
   const m = document.createElement('div');
   m.className = 'menu';
   m.innerHTML = `
-    <button data-a="sync-out">复制同步码</button>
+    <button data-a="sync-out">复制同步码（移动端 ⇄ 电脑）</button>
     <button data-a="sync-in">粘贴同步码导入</button>
     <button data-a="share">复制带数据的分享链接</button>
     <hr>
     <button data-a="newitem">+ 新增物品</button>
+    <button data-a="stats">数据概览（时间 / 回收）</button>
+    <button data-a="space">画布尺寸…</button>
     <button data-a="tags">标签管理（改名 / 合并）</button>
     <hr>
     <button data-a="json">导出 JSON 备份</button>
-    <button data-a="csv">导出 CSV 清单</button>
+    <button data-a="csv">导出全部 CSV</button>
     <button data-a="import">导入 JSON 文件</button>
     <hr>
     <button data-a="undo">撤销上一步</button>
@@ -1244,6 +1847,8 @@ $('#btnExport').onclick = e => {
     if (a === 'import') $('#fileInput').click();
     if (a === 'undo') undo();
     if (a === 'newitem') openItemModal(null, true);
+    if (a === 'stats') openStats();
+    if (a === 'space') openSpaceModal();
     if (a === 'tags') openTagMgr();
     if (a === 'sync-in') openSyncIn();
     if (a === 'sync-out') {
@@ -1252,14 +1857,20 @@ $('#btnExport').onclick = e => {
       if (await copyText(code)) toast(`同步码已复制（${code.length} 字符），到另一端选「粘贴同步码导入」`);
       else codeModal('同步码', code, '长按或全选下方文本复制，到另一端「粘贴同步码导入」。');
     }
-    if (a === 'share' && confirm('链接会包含整份清单，任何获得链接的人都可以解码查看。继续复制？')) {
+    if(a==='share'&&confirm('链接含整份清单，获得链接的人可读取内容。确认复制？')) {
       const code = await packData();
-      const url = location.origin + location.pathname + '#s=' + encodeURIComponent(code);
+      const url = location.href.split('#')[0] + '#s=' + encodeURIComponent(code);
       if (await copyText(url)) toast('带数据的链接已复制，另一台打开会自动提示导入');
       else codeModal('分享链接', url, '复制后在另一台设备浏览器打开，会提示导入这份数据。');
     }
-    if (a === 'exit') disconnect();
-    if (a === 'clear') { if (confirm('清空全部区域与物品？所有设备将同步清空。')) { snapshot(); state = { space: { ...SPACE }, containers: [], items: [] }; save(); ui.cid = null; ui.view = 'plan'; renderAll(); toast('已清空', '撤销', undo); } }
+    if(a==='exit')disconnect();
+    if (a === 'clear') {
+      ask('清空全部数据', '所有设备的清单都将清空，请先导出备份。','确认清空').then(ok => {
+        if (!ok) return;
+         state = { space: { ...sp() }, containers: [], items: [], meta: state.meta };
+        save(); ui.cid = null; ui.view = 'plan'; renderAll(); toast('已清空', '撤销', undo);
+      });
+    }
   };
   setTimeout(() => document.addEventListener('click', function h(ev) {
     if (popEl && !popEl.contains(ev.target)) { closePop(); document.removeEventListener('click', h); }
@@ -1284,7 +1895,7 @@ function b64dec(str) {
   return u8;
 }
 async function packData() {
-  const json = JSON.stringify({ v: 1, containers: state.containers, items: state.items });
+  const json = JSON.stringify({ v: 4, space:sp(), containers: state.containers, items: state.items });
   const bytes = new TextEncoder().encode(json);
   if (window.CompressionStream) {
     try {
@@ -1296,9 +1907,9 @@ async function packData() {
   return 'R' + b64enc(bytes);
 }
 async function unpackData(raw) {
-  const code = String(raw).trim().replace(/\s/g, '');
+  const source=String(raw).trim();if(source.startsWith('{'))return JSON.parse(source);const code=source.replace(/\s/g,'');
   if (!code) throw new Error('empty');
-  if (code[0] === '{') return JSON.parse(code);
+
   const flag = code[0], body = code.slice(1);
   const u8 = b64dec(body);
   let json;
@@ -1313,8 +1924,8 @@ async function unpackData(raw) {
   return d;
 }
 function applyData(d) {
-  state.containers = (d.containers || []).map(c => Object.assign({}, c));
-  state.items = (d.items || []).map(i => Object.assign({ tags: [], icon: '📦', status: '在用', buyDate: '', price: 0 }, i));
+  state=normalizeData(d);ui.tags.clear();ui.q='';
+
   ui.cid = null; ui.view = 'plan'; ui.statusFilter = ''; ui.sel.clear(); ui.batch = false;
   save(); renderAll();
 }
@@ -1350,42 +1961,25 @@ function openSyncIn() {
       const d = await unpackData($('#syncIn').value);
       closeModal();
       chooseImport(d, '同步码');
-    } catch (e) { toast('同步码无法识别，请检查是否复制完整'); }
+    } catch (e) {
+      const msg = /empty/.test(e.message) ? '还没粘贴内容'
+        : /bad/.test(e.message) ? '数据格式不对，请确认是「物品空间」的同步码'
+          : '识别失败：可能只复制了一部分。请重新「复制同步码」（自动全选），或用 JSON 备份导入';
+      toast(msg);
+    }
   };
   setTimeout(() => $('#syncIn')?.focus(), 50);
 }
 
-let undoStack = [];
-function snapshot() {
-  try {
-    undoStack.push(JSON.stringify(state));
-    if (undoStack.length > 15) undoStack.shift();
-  } catch (e) { }
-}
-function undo() {
-  const s0 = undoStack.pop();
-  if (!s0) return toast('没有可撤销的操作');
-  state = JSON.parse(s0);
-  save(); renderAll(); toast('已撤销');
-}
-document.addEventListener('click', e => {
-  if (e.target.closest('[data-act="del"], #mDel, #btnDelC')) snapshot();
-}, true);
-document.addEventListener('keydown', e => {
-  if (ready && !paused && !e.target.matches('input,textarea') && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
-});
-
-/* =========================================================
-   全局交互
-   ========================================================= */
 function toggleTag(t) {
+  ui.sel.clear();
   if (ui.tags.has(t)) ui.tags.delete(t); else ui.tags.add(t);
   renderAll();
 }
 $('#clist').addEventListener('click', e => {
   const b = e.target.closest('.citem');
   if (!b) return;
-  ui.cid = b.dataset.cid; ui.view = 'detail'; renderAll();
+  setSheet(false); ui.cid = b.dataset.cid; ui.view = 'detail'; renderAll();
 });
 $('#taglist').addEventListener('click', e => {
   const b = e.target.closest('[data-tag]');
@@ -1394,12 +1988,14 @@ $('#taglist').addEventListener('click', e => {
 $('#stashlist').addEventListener('click', e => {
   const b = e.target.closest('[data-stash]');
   if (!b) return;
-  ui.statusFilter = b.dataset.stash; ui.view = 'list';
+  ui.q='';ui.tags.clear();ui.statusFilter = b.dataset.stash; ui.view = 'list';
   ui.batch = false; ui.sel.clear(); setSheet(false); renderAll();
 });
 $('#btnTagMgr').onclick = openTagMgr;
 document.addEventListener('click', e => {
-  if (e.target.id === 'clearTags') { ui.tags.clear(); renderAll(); }
+  if (e.target.id === 'clearTags') { ui.sel.clear();ui.tags.clear(); renderAll(); }
+  if (e.target.id === 'tagMore') { ui.tagMore = !ui.tagMore; renderRail(); }
+  if (e.target.id === 'tagMoreList') { ui.tagMoreList = !ui.tagMoreList; renderAll(); }
 });
 $('#tabPlan').onclick = () => { ui.view = 'plan'; renderAll(); };
 $('#tabList').onclick = () => { ui.statusFilter = ''; ui.view = 'list'; renderAll(); };
@@ -1407,30 +2003,48 @@ $('#btnAddArea').onclick = () => {
   // 放在空白处：找一块没被占用的位置
   const w = 240, h = 180;
   let spot = { x: 30, y: 30 };
-  for (let y = 20; y < SPACE.h - h; y += 20) {
-    for (let x = 20; x < SPACE.w - w; x += 20) {
+  for (let y = 20; y < sp().h - h; y += 20) {
+    for (let x = 20; x < sp().w - w; x += 20) {
       const hit = state.containers.some(c => !(x + w < c.x || x > c.x + c.w || y + h < c.y || y > c.y + c.h));
-      if (!hit) { spot = { x, y }; y = SPACE.h; break; }
+      if (!hit) { spot = { x, y }; y = sp().h; break; }
     }
   }
   openContainerModal(null, { ...spot, w, h });
 };
-$('#btnTheme').onclick = () => {
-  const cur = document.documentElement.dataset.theme;
-  document.documentElement.dataset.theme = cur === 'dark' ? 'light' : 'dark';
-  try { localStorage.setItem('inventory.theme', document.documentElement.dataset.theme); } catch (e) { }
+const THEME_KEY = 'inventory.theme2';
+function themePref() {
+  try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) { return 'auto'; }
+}
+function applyTheme() {
+  const pref = themePref();
+  const dark = pref === 'auto' ? matchMedia('(prefers-color-scheme: dark)').matches : pref === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const btn = $('#btnTheme');
+  if (btn) {
+    btn.textContent = pref === 'auto' ? '◐' : pref === 'dark' ? '☾' : '☀';
+    btn.title = pref === 'auto' ? '跟随系统（点击切换）' : pref === 'dark' ? '深色（点击切换）' : '浅色（点击切换）';
+  }
   lastTmSize = '';
-  renderAll();
+}
+$('#btnTheme').onclick = () => {
+  const order = ['auto', 'dark', 'light'];
+  const next = order[(order.indexOf(themePref()) + 1) % order.length];
+  try { localStorage.setItem(THEME_KEY, next); } catch (e) { }
+  applyTheme(); renderAll();
+  toast(next === 'auto' ? '跟随系统' : next === 'dark' ? '深色模式' : '浅色模式');
 };
-try {
-  const t = localStorage.getItem('inventory.theme');
-  if (t) document.documentElement.dataset.theme = t;
-} catch (e) { }
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (themePref() === 'auto') { applyTheme(); renderAll(); } });
+applyTheme();
 
 /* =========================================================
    主渲染
    ========================================================= */
 function renderAll() {
+  if(!state)return;
+  if(ui.view==='detail'&&!cById(ui.cid)){ui.view='plan';ui.cid=null}
+  if(ui.view!=='list'){ui.batch=false;ui.sel.clear();$('#batchbar')?.remove()}
+  if(ui.view!==ui.lastView){$('.stage').scrollTop=0;ui.lastView=ui.view}
+  for(const t of ui.tags)if(!state.items.some(i=>i.tags.includes(t)))ui.tags.delete(t);
   renderRail();
   $('#vPlan').hidden = ui.view !== 'plan';
   $('#vDetail').hidden = ui.view !== 'detail';
@@ -1458,7 +2072,7 @@ $$('#bnav button').forEach(b => b.onclick = () => {
   const k = b.dataset.nav;
   if (k === 'rail') { setSheet(!sheetOpen()); return; }
   setSheet(false);
-  ui.view = k; renderAll();
+  if(k==='list'&&ui.view!=='list')ui.statusFilter=''; ui.view = k; renderAll();
 });
 document.addEventListener('click', e => {
   if (!sheetOpen()) return;
@@ -1467,7 +2081,7 @@ document.addEventListener('click', e => {
   setSheet(false);
 });
 
-
+$('#saveExport').onclick=exportJSON;
 for(const el of $$('.topact,.tabs,.app,#bnav')) el.inert=true;
 $('#cloud').onclick=refreshCloud;
 window.addEventListener('online',refreshCloud);

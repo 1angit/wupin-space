@@ -904,7 +904,7 @@ function openContainerModal(c, rect) {
     save(); closeModal(); renderAll();
     if (isNew) toast('区域已创建，开始放东西吧');
   };
-  setTimeout(() => $('#mName').focus(), 40);
+  setTimeout(() => $('#mName')?.focus(), 40);
 }
 
 function openItemModal(it, isNew, preset) {
@@ -968,7 +968,7 @@ function openItemModal(it, isNew, preset) {
     else { snapshot(); Object.assign(it, data); }
     save(); closeModal(); renderAll(); toast(fresh ? '已添加' : '已保存');
   };
-  setTimeout(() => $('#mName').select(), 40);
+  setTimeout(() => $('#mName')?.select(), 40);
 }
 
 /* ===== 批量：移动 / 打标签 / 改状态 ===== */
@@ -1030,7 +1030,7 @@ function openTagApplyModal(ids) {
     });
     ui.sel.clear(); ui.batch = false; save(); closeModal(); renderAll(); toast('标签已更新', '撤销', undo);
   };
-  setTimeout(() => $('#tgIn').focus(), 40);
+  setTimeout(() => $('#tgIn')?.focus(), 40);
 }
 
 /* ===== 标签管理：改名 / 合并 / 删除 ===== */
@@ -1352,7 +1352,7 @@ function openSyncIn() {
       chooseImport(d, '同步码');
     } catch (e) { toast('同步码无法识别，请检查是否复制完整'); }
   };
-  setTimeout(() => $('#syncIn').focus(), 50);
+  setTimeout(() => $('#syncIn')?.focus(), 50);
 }
 
 let undoStack = [];
